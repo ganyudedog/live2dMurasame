@@ -1,8 +1,13 @@
+import { Cron } from 'croner';
+import { applyCountdown, calendarDate, countdownDeadline, cronFor, foldCountdown, nextTime, parseReminder, startOfNextDate, type ReminderToolRequest } from './reminderPlan';
 export type ReminderChannel =
   | { kind: 'desktop' }
   | { kind: 'channel'; channelId: string; source: string; conversationId: string; requestId?: string };
 
-export type ReminderChannelDelivery = (record: ReminderRecord) => boolean | 'submitted' | Promise<boolean | 'submitted'>;
+export type ReminderChannelDelivery = (
+  record: ReminderRecord,
+  signal?: AbortSignal,
+) => boolean | 'submitted' | { sentence: string; speakText?: string } | Promise<boolean | 'submitted' | { sentence: string; speakText?: string }>;
 
 export interface ReminderRecord {
   id: string;
@@ -10,6 +15,13 @@ export interface ReminderRecord {
   sentence: string;
   speakText?: string;
   submittedAt?: number;
+  schedule?: ReminderToolRequest['schedule'];
+  cron?: string;
+  timezone?: string;
+  task?: string;
+  retryAt?: number;
+  submittedText?: string;
+  receiptVersion?: string;
   history?: { modelPath: string; archive?: PetMemoryArchive; sender?: PetMemoryTurn['sender'] };
   channel: ReminderChannel;
 }
@@ -32,147 +44,259 @@ const readStored = (): StoredReminder[] => {
       const { delivered, ...rest } = item;
       return delivered === false ? [rest] : [];
     });
-    const records = pending.filter((item): item is StoredReminder => isRecord(item)
+    const folded = pending.map((item) => {
+      if (!isRecord(item) || typeof item.sentence !== 'string') return item;
+      const sentence = foldCountdown(item.sentence, item.target);
+      const speakText = typeof item.speakText === 'string' ? foldCountdown(item.speakText, item.target) : item.speakText;
+      if (!('calculation' in item) && !('target' in item) && sentence === item.sentence && speakText === item.speakText) return item;
+      const rest = { ...item, sentence, ...(typeof speakText === 'string' ? { speakText } : {}) };
+
+      return rest;
+    });
+    const records = folded.filter((item): item is StoredReminder => isRecord(item)
       && typeof item.id === 'string' && Number.isFinite(item.dueAt) && typeof item.sentence === 'string'
       && (item.speakText === undefined || typeof item.speakText === 'string')
       && (item.submittedAt === undefined || Number.isFinite(item.submittedAt))
-      && item.sentence.trim().length > 0 && validChannel(item.channel));
-    if (parsed.some(item => isRecord(item) && 'delivered' in item)) writeStored(records);
+      && (item.sentence.trim().length > 0 || typeof item.task === 'string') && validChannel(item.channel));
+    if (JSON.stringify(parsed) !== JSON.stringify(records)) writeStored(records);
     return records;
   } catch { return []; }
 };
 const writeStored = (items: StoredReminder[]): void => localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
 
+interface RuntimeOptions {
+    desktopDeliver: (sentence: string, id: string, speakText?: string) => Promise<void>;
+    channelDeliver?: ReminderChannelDelivery;
+    generate?: (record: ReminderRecord, signal: AbortSignal) => Promise<{ sentence: string; speakText?: string }>;
+    onDelivered?: (record: ReminderRecord) => void;
+}
+
 export class ReminderRuntime {
   private records: StoredReminder[] = readStored();
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private readonly retries = new Map<string, number>();
-  private active = false;
+  private readonly jobs = new Map<string, Cron>();
+  private readonly running = new Map<string, AbortController>();
   private disposed = false;
-  private readonly desktopDeliver: (sentence: string, reminderId: string, speakText?: string) => Promise<void>;
   private readonly channelDeliveries = new Map<string, ReminderChannelDelivery>();
-  private readonly onDelivered?: (record: ReminderRecord) => void;
 
-  constructor(options: {
-    desktopDeliver: (sentence: string, reminderId: string, speakText?: string) => Promise<void>;
-    channelDeliver?: (record: StoredReminder) => boolean;
-    onDelivered?: (record: ReminderRecord) => void;
-  }) {
-    this.desktopDeliver = options.desktopDeliver;
-    this.onDelivered = options.onDelivered;
+  private readonly options: RuntimeOptions;
+  constructor(options: RuntimeOptions) {
+    this.options = options;
     if (options.channelDeliver) this.channelDeliveries.set('*', options.channelDeliver);
   }
 
-  start(): void {
+  private receiptId(item: ReminderRecord) {
+    const id = item.receiptVersion ?? item.id;
+    return item.cron ? `${id}@${item.dueAt}` : id;
+  }
+
+  private stop(id: string) {
+    this.jobs.get(id)?.stop();
+    this.jobs.delete(id);
+    this.running.get(id)?.abort();
+    this.running.delete(id);
+  }
+
+  private replace(old: ReminderRecord | undefined, next?: ReminderRecord) {
+    const records = this.records.filter(item => item !== old);
+    if (next) records.push(next);
+    writeStored(records);
+    this.records = records;
+    if (old) this.stop(old.id);
+    if (next) this.arm(next);
+  }
+
+  private arm(item: ReminderRecord, wakeAt = item.retryAt ?? item.dueAt) {
+    if (this.disposed || item.submittedAt !== undefined || this.running.has(item.id)) return;
+    this.jobs.get(item.id)?.stop();
+    const at = Math.max(wakeAt, Date.now() + 1);
+    this.jobs.set(item.id, new Cron(new Date(at), () => { void this.deliver(item); }));
+  }
+
+  start() { this.retryDue(); }
+
+  retryDue() {
     if (this.disposed) return;
-    void this.pump();
+    for (const item of this.records) {
+      if (item.submittedAt !== undefined || this.running.has(item.id)) continue;
+      if ((item.retryAt ?? item.dueAt) <= Date.now()) void this.deliver(item);
+      else this.arm(item);
+    }
   }
 
   pendingChannels(source: string) {
-    return this.records.flatMap(({ channel, id, sentence, submittedAt }) => channel.kind === 'channel' && channel.source === source
-      ? [{ channelId: channel.channelId, conversationId: channel.conversationId, id, sentence, submittedAt }] : []);
+    return this.records.flatMap(item => item.channel.kind === 'channel' && item.channel.source === source
+      ? [{ channelId: item.channel.channelId, conversationId: item.channel.conversationId, id: this.receiptId(item),
+        sentence: item.submittedText ?? item.sentence, submittedAt: item.submittedAt }] : []);
   }
 
-  retryDue(): void {
-    if (this.disposed) return;
-    void this.pump();
-  }
-
-  registerChannel(channelId: string, deliver: ReminderChannelDelivery): () => void {
-    if (!channelId.trim()) throw new Error('提醒渠道标识不能为空');
+  registerChannel(channelId: string, deliver: ReminderChannelDelivery) {
+    if (!channelId.trim()) throw Error('提醒渠道标识不能为空');
     this.channelDeliveries.set(channelId, deliver);
     for (const item of this.records) {
-      if (item.channel.kind === 'channel' && item.channel.channelId === channelId && !item.submittedAt) this.retries.delete(item.id);
+      if (item.channel.kind === 'channel' && item.channel.channelId === channelId && !item.submittedAt && !item.retryAt && item.dueAt <= Date.now()) void this.deliver(item);
     }
-    this.retryDue();
-    return () => {
-      if (this.channelDeliveries.get(channelId) === deliver) this.channelDeliveries.delete(channelId);
-    };
+    return () => { if (this.channelDeliveries.get(channelId) === deliver) this.channelDeliveries.delete(channelId); };
   }
 
-  add(dueAt: number, sentence: string, channel: ReminderChannel, speakText?: string, history?: ReminderRecord['history']): { id: string; dueAt: number; sentence: string } {
-    if (!Number.isFinite(dueAt) || dueAt <= Date.now() || !sentence.trim()) throw new Error('提醒时间必须在未来，且成品句不能为空');
-    const id = `reminder_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const storedChannel = channel.kind === 'desktop' ? channel : {
-      kind: 'channel' as const, channelId: channel.channelId, source: channel.source, conversationId: channel.conversationId, requestId: channel.requestId,
-    };
-    this.records.push({ id, dueAt: Math.floor(dueAt), sentence: sentence.trim(), ...(speakText?.trim() ? { speakText: speakText.trim() } : {}), channel: storedChannel, history });
-    writeStored(this.records);
-    this.schedule();
-    return { id, dueAt: Math.floor(dueAt), sentence: sentence.trim() };
+  apply(input: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history']) {
+    const request = parseReminder(input);
+    if (request.action === 'update') return this.update(request.id!, request, channel);
+    if (request.action === 'remove') return this.remove(request.id!, channel);
+    return this.add(request, channel, history);
   }
 
-  dispose(): void {
+  private plan(request: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history'], old?: ReminderRecord): ReminderRecord {
+    const timezone = old?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const schedule = request.schedule ?? (request.dueAt ? undefined : old?.schedule);
+    const cron = schedule && cronFor(schedule);
+    const dueAt = request.dueAt ?? (request.schedule ? nextTime(cron!, timezone, Date.now()) : old?.dueAt);
+    if (!dueAt || dueAt <= Date.now()) throw Error('提醒时间必须在未来');
+    const task = request.task ?? (request.sentence ? undefined : old?.task);
+    const sentence = task ? '' : request.sentence ?? old?.sentence ?? '';
+    const speakText = request.speak_text ?? (request.sentence || task ? undefined : old?.speakText);
+    const deadline = task ? undefined : countdownDeadline(sentence, speakText);
+    if (deadline && calendarDate(dueAt, timezone) > deadline) throw Error('首次投递超过倒计时期限');
+    return { id: old?.id ?? request.id ?? `reminder_${crypto.randomUUID()}`, dueAt, sentence, channel, history, schedule, cron,
+      timezone, task, speakText };
+  }
+
+  add(input: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history']): Pick<ReminderRecord, 'id'|'dueAt'|'sentence'>;
+  add(dueAt: number, sentence: string, channel: ReminderChannel, speakText?: string, history?: ReminderRecord['history']): Pick<ReminderRecord, 'id'|'dueAt'|'sentence'>;
+  add(input: number | ReminderToolRequest, destination: string | ReminderChannel, extra?: ReminderChannel | ReminderRecord['history'], speech?: string, history?: ReminderRecord['history']) {
+    const legacy = typeof input === 'number';
+    const request = parseReminder(legacy ? { dueAt: input, sentence: destination, speak_text: speech } : input);
+    const channel = (legacy ? extra : destination) as ReminderChannel;
+    const item = this.plan(request, channel, legacy ? history : extra as ReminderRecord['history']);
+    if (this.records.some(record => record.id === item.id)) throw Error('提醒 id 已存在');
+    this.replace(undefined, item);
+    return { id: item.id, dueAt: item.dueAt, sentence: item.sentence };
+  }
+
+  private owned(id: string, channel: ReminderChannel) {
+    const item = this.records.find(record => record.id === id);
+    const owner = item?.channel;
+    if (!item || owner?.kind !== channel.kind || (owner.kind === 'channel' && channel.kind === 'channel' &&
+      (owner.source !== channel.source || owner.conversationId !== channel.conversationId))) throw Error('本会话没有该提醒');
+    return item;
+  }
+  update(id: string, patch: ReminderToolRequest, channel: ReminderChannel) {
+    const old = this.owned(id, channel);
+    const item = this.plan(parseReminder({ ...patch, action: 'update', id }), old.channel, old.history, old);
+    if (old.submittedAt !== undefined || this.running.has(id)) item.receiptVersion = `${id}:${crypto.randomUUID()}`;
+    else item.receiptVersion = old.receiptVersion;
+    this.replace(old, item);
+    return { id, dueAt: item.dueAt, sentence: item.sentence };
+  }
+  remove(id: string, channel: ReminderChannel) {
+    this.replace(this.owned(id, channel));
+    return { id, removed: true };
+  }
+
+  dispose() {
     this.disposed = true;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
+    for (const item of this.records) this.stop(item.id);
   }
 
-  private schedule(): void {
-    if (this.disposed || this.active) return;
-    if (this.timer !== null) clearTimeout(this.timer);
-    const next = this.records.reduce((min, item) => Math.min(min, this.wakeAt(item)), Infinity);
-    if (Number.isFinite(next)) this.timer = setTimeout(() => { this.timer = null; void this.pump(); }, Math.min(0x7fffffff, Math.max(0, next - Date.now())));
+  private complete(item: ReminderRecord, sentence: string) {
+    const sent = { ...item, id: this.receiptId(item), sentence };
+    let next: ReminderRecord | undefined;
+    if (item.cron) {
+      const timezone = item.timezone!;
+      const dueAt = nextTime(item.cron, timezone, Date.now());
+      const deadline = countdownDeadline(item.sentence, item.speakText);
+      if (!deadline || calendarDate(dueAt, timezone) <= deadline) next = { ...item, dueAt, retryAt: undefined, submittedAt: undefined, submittedText: undefined };
+    }
+    this.replace(item, next);
+    this.options.onDelivered?.(sent);
   }
 
-  private wakeAt(item: ReminderRecord): number {
-    if (item.submittedAt !== undefined) return Infinity;
-    return Math.max(item.dueAt, this.retries.get(item.id) ?? 0);
-  }
-
-  confirmDelivery(reminderId: string, delivered: boolean, source: string): void {
+  confirmDelivery(id: string, accepted: boolean, source: string) {
     if (this.disposed) return;
-    const item = this.records.find(record => record.id === reminderId);
-    if (!item || item.submittedAt === undefined || item.channel.kind !== 'channel' || item.channel.source !== source) return;
-    if (delivered) {
-      this.complete(item);
-      this.schedule();
+    const item = this.records.find(record => this.receiptId(record) === id && record.submittedAt !== undefined);
+    if (!item || item.channel.kind !== 'channel' || item.channel.source !== source) return;
+    if (accepted) this.complete(item, item.submittedText ?? item.sentence);
+    else this.replace(item, { ...item, submittedAt: undefined, submittedText: undefined, retryAt: Date.now() + 30_000 });
+  }
+
+  private async deliver(item: ReminderRecord) {
+    if (this.disposed || !this.records.includes(item) || this.running.has(item.id) || item.submittedAt !== undefined) return;
+    this.jobs.get(item.id)?.stop();
+    this.jobs.delete(item.id);
+    const send = item.channel.kind === 'channel' && (this.channelDeliveries.get(item.channel.channelId) ?? this.channelDeliveries.get('*'));
+    if (item.channel.kind === 'channel' && !send) {
+      this.arm(item, Date.now() + 30_000);
       return;
     }
-    delete item.submittedAt;
-    this.retries.set(reminderId, Date.now() + 30_000);
-    writeStored(this.records);
-    this.schedule();
-  }
-
-  private complete(item: ReminderRecord): void {
-    this.retries.delete(item.id);
-    this.records = this.records.filter(record => record.id !== item.id);
-    writeStored(this.records);
-    this.onDelivered?.(item);
-  }
-
-  private async pump(): Promise<void> {
-    if (this.active || this.disposed) return;
-    this.active = true;
+    const caughtUp = missedOccurrence(item);
+    if (caughtUp) {
+      // 补送最近这一次之前先改到期时刻，回执 id 才对得上这一次。
+      item.dueAt = caughtUp;
+      writeStored(this.records);
+    }
+    const controller = new AbortController();
+    this.running.set(item.id, controller);
+    let retry = false;
     try {
-      const due = this.records.filter(item => this.wakeAt(item) <= Date.now()).sort((a, b) => a.dueAt - b.dueAt);
-      for (const item of due) {
-        if (this.disposed) break;
-        let result: boolean | 'submitted' = false;
-        try {
-          if (item.channel.kind === 'desktop') {
-            await this.desktopDeliver(item.sentence, item.id, item.speakText);
-            result = true;
-          } else {
-            const deliver = this.channelDeliveries.get(item.channel.channelId) ?? this.channelDeliveries.get('*');
-            result = deliver ? await deliver(item) : false;
-          }
-        } catch { /* A failed attempt remains eligible after the retry delay. */ }
-        if (result === true) {
-          this.complete(item);
-        } else if (result === 'submitted') {
+      let sentence = item.sentence;
+      let speakText = item.speakText;
+      if (item.task && item.channel.kind === 'desktop') {
+        const generated = await this.options.generate?.(item, controller.signal);
+        if (!generated?.sentence.trim()) throw Error('未生成提醒正文');
+        ({ sentence, speakText } = generated);
+      } else if (!item.task) {
+        const today = calendarDate(Date.now(), item.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+        sentence = applyCountdown(sentence, today);
+        if (speakText) speakText = applyCountdown(speakText, today);
+      }
+      if (controller.signal.aborted) return;
+      const id = this.receiptId(item);
+      if (item.channel.kind === 'desktop') {
+        await this.options.desktopDeliver(sentence, id, speakText);
+        if (!controller.signal.aborted) this.complete(item, sentence);
+      } else if (send) {
+        const outbound = { ...item, id, sentence, speakText };
+        if (item.task) {
+          // 频道先决定收不收。收下后的正文随这次投递结果回来，再记下，回执才能对上。
+          const produced = await send(outbound, controller.signal);
+          if (controller.signal.aborted) return;
+          if (!produced || typeof produced !== 'object') retry = true;
+          else if (!produced.sentence.trim()) throw Error('未生成提醒正文');
+          else {
+            sentence = produced.sentence;
+            speakText = produced.speakText;
             item.submittedAt = Date.now();
+            item.submittedText = sentence;
+            if (speakText) item.speakText = speakText;
             writeStored(this.records);
+          }
         } else {
-          this.retries.set(item.id, Date.now() + 30_000);
+          // Persist the exact outbound text and receipt id before the sender can acknowledge inline.
+          item.submittedAt = Date.now();
+          item.submittedText = sentence;
+          writeStored(this.records);
+          const accepted = await send(outbound, controller.signal);
+          retry = !accepted;
         }
       }
-    } finally {
-      this.active = false;
-      this.schedule();
+    } catch { retry = true; }
+    finally {
+      if (this.running.get(item.id) === controller) this.running.delete(item.id);
+      if (retry && !controller.signal.aborted) this.replace(item, { ...item, submittedAt: undefined, submittedText: undefined, retryAt: Date.now() + 30_000 });
     }
   }
 }
+/** 关掉期间错过多次时，取仍在期限以内的最近一次。补送不改周期，失败重试也不改。 */
+const missedOccurrence = (item: ReminderRecord): number | undefined => {
+  if (!item.cron || !item.timezone || item.retryAt || Date.now() - item.dueAt < 60_000) return;
+  const cron = new Cron(item.cron, { timezone: item.timezone });
+  const latest = cron.previousRuns(1, new Date(Date.now() + 1))[0];
+  if (!latest || latest.getTime() <= item.dueAt) return;
+  const deadline = countdownDeadline(item.sentence, item.speakText);
+  if (!deadline || calendarDate(latest.getTime(), item.timezone) <= deadline) return latest.getTime();
+  const onOrBeforeDeadline = cron.previousRuns(2, new Date(startOfNextDate(deadline, item.timezone)))
+    .find((run) => calendarDate(run.getTime(), item.timezone!) <= deadline);
+  if (!onOrBeforeDeadline || onOrBeforeDeadline.getTime() <= item.dueAt) return;
+  return onOrBeforeDeadline.getTime();
+};
 
 export const reminderStorageKey = STORAGE_KEY;

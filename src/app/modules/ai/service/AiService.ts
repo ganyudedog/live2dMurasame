@@ -1,3 +1,4 @@
+import type { ReminderToolRequest } from '../modules/reminders/reminderPlan';
 import { imageStats } from '../../../../../shared/ai/turnImages.js';
 import { computed, makeObservable, observable, reaction, runInAction, type IReactionDisposer } from 'mobx';
 import type { LlmService } from '../modules/llm/service/LlmService';
@@ -30,7 +31,7 @@ export class AiService {
   private lastConversationId: string | null = null;
   private activeDisplayText = '';
   private readonly asrSubscriptions: Array<() => void> = [];
-  private reminderSink: ((dueAt: number, sentence: string, speakText?: string) => Promise<unknown> | unknown) | null = null;
+  private reminderSink: ((request: ReminderToolRequest) => Promise<unknown> | unknown) | null = null;
   readonly llm: LlmService;
   readonly tts: TtsService;
   readonly asr: AsrService;
@@ -122,6 +123,22 @@ export class AiService {
   onTextResponse(listener: (response: TextAiResponse) => void): Disposable {
     this.responseListeners.add(listener);
     return () => this.responseListeners.delete(listener);
+  }
+
+  async generateReminder(task: string, id: string, signal: AbortSignal) {
+    const context = this.log.contextRegistry.register('AiService', { relation: 'reminder', params: { id }, behavior: '到期生成提醒内容' });
+    const trace = context.beginTrace('generateReminder');
+    try {
+      const config = this.stateBus.chatConfig;
+      const result = await this.llm.ask(task, { model: config.model, apiKey: config.apiKey, baseURL: config.baseURL,
+        reasoningEffort: config.reasoningEffort, requestId: id, signal, trace });
+      if (!result.ok || !result.reply?.display_text?.trim()) throw Error(result.error ?? '未生成提醒正文');
+      trace.end({ id });
+      return { sentence: result.reply.display_text, speakText: result.reply.speak_text };
+    } catch (error) {
+      trace.fail('生成提醒失败', { id }, error);
+      throw error;
+    } finally { context.dispose(); }
   }
 
   async deliverReminder(text: string, reminderId: string, speakText?: string): Promise<void> {
@@ -223,9 +240,9 @@ export class AiService {
         images,
         cue: presence,
         signal: controller.signal,
-        reminderChannel: { kind: 'desktop', onReminder: (dueAt, sentence, speakText) => {
+        reminderChannel: { kind: 'desktop', onReminder: (plan) => {
           if (!this.reminderSink) throw new Error('提醒运行时不可用');
-          return this.reminderSink(dueAt, sentence, speakText);
+          return this.reminderSink(plan);
         } },
         model: aiConfig.model,
         apiKey: aiConfig.apiKey,

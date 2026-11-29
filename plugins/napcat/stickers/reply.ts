@@ -16,3 +16,15 @@ export const mapStickerReply = (text: string, choices: readonly StickerChoice[])
   }).trim();
   return selected ? `${clean}[[sticker:${selected}]]` : clean;
 };
+
+/** The text is sent as written. A matching word is removed and its image follows. */
+export const stickerMessage = (text: string, choices: readonly (StickerChoice & { url?: string })[]): Array<{ type: string; data: Record<string, unknown> }> => {
+  const mapped = mapStickerReply(text, choices);
+  const marker = /\[\[sticker:([a-f0-9]{16})\]\]$/.exec(mapped);
+  const body = marker ? mapped.slice(0, marker.index).trim() : mapped;
+  const image = marker ? choices.find((item) => item.id === marker[1] && item.url) : undefined;
+  const message: Array<{ type: string; data: Record<string, unknown> }> = [];
+  if (body) message.push({ type: 'text', data: { text: body } });
+  if (image?.url) message.push({ type: 'image', data: { file: image.url } });
+  return message;
+};

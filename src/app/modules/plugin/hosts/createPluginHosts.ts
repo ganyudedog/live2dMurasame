@@ -37,7 +37,10 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
   const reminderRuntime = deps.windowKind === 'pet' && deps.ai
     ? new ReminderRuntime({
       desktopDeliver: (sentence, reminderId, speakText) => deps.ai!.deliverReminder(sentence, reminderId, deps.config.modelConfig?.tts?.enabled ? speakText : undefined),
-      channelDeliver: () => false,
+      generate: (record, signal) => {
+        const requestId = `${record.id}:${record.dueAt}:${crypto.randomUUID()}`;
+        return deps.ai!.generateReminder(record.task!, requestId, signal);
+      },
       onDelivered: (record) => {
         const desktop = record.channel.kind === 'desktop';
         const modelPath = record.history?.modelPath ?? (desktop ? deps.config.activeModelPath : undefined);
@@ -52,21 +55,20 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
       },
     })
     : null;
+  const executeConversation = createDefaultConversationExecutor(deps.config, deps.log, {
+    onReminder: (request, context, options, origin) => {
+      if (!reminderRuntime) throw new Error('提醒运行时不可用');
+      return reminderRuntime.apply(request, {
+        kind: 'channel', channelId: context.channelId, source: options.source, conversationId: context.conversationId, requestId: context.requestId,
+      }, deps.config.activeModelPath ? { modelPath: deps.config.activeModelPath, archive: origin.memoryArchive, sender: origin.sender } : undefined);
+    },
+  });
   if (reminderRuntime && deps.ai) {
-    deps.ai.bindReminderSink((dueAt, sentence, speakText) => reminderRuntime.add(dueAt, sentence, { kind: 'desktop' }, speakText,
+    deps.ai.bindReminderSink(request => reminderRuntime.apply(request, { kind: 'desktop' },
       deps.config.activeModelPath ? { modelPath: deps.config.activeModelPath } : undefined));
     reminderRuntime.start();
   }
-  const ai = new AiHost(
-    createDefaultConversationExecutor(deps.config, deps.log, {
-      onReminder: (request, context, options, origin) => {
-        if (!reminderRuntime) throw new Error('提醒运行时不可用');
-        return reminderRuntime.add(request.dueAt, request.sentence, {
-          kind: 'channel', channelId: context.channelId, source: options.source, conversationId: context.conversationId, requestId: context.requestId,
-        }, request.speakText, deps.config.activeModelPath && origin.memoryArchive
-          ? { modelPath: deps.config.activeModelPath, archive: origin.memoryArchive, sender: origin.sender } : undefined);
-      },
-    }),
+  const ai = new AiHost(executeConversation,
     () => {
       const models = getLlmModels();
       const chat = loadLlmSelection(models, 'chat');

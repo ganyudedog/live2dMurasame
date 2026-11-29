@@ -111,6 +111,7 @@ export const createDefaultConversationExecutor = (
             historyMessages: buildRecentConversation(recent.turns.filter((turn) =>
               turn.sender?.id === request.sender?.id && turn.conversationId === context.conversationId)).historyMessages,
             reminderSpeakLang: speakLang,
+            ...(scenePrompt ? { scenePrompt } : {}),
             onReminder: executorOptions.onReminder ? (reminder) => executorOptions.onReminder?.(reminder, context, options, request) : undefined,
             summarize: global.memoryModel?.trim() ? async (systemPrompt, userPrompt, signal) => {
               const result = await requestStructuredLLM({ apiKey: global.apiKey, baseURL: global.baseURL, model: global.memoryModel }, {

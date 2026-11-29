@@ -134,39 +134,75 @@ async function run() {
     }
     case 'reminder.deliver': {
       const { input, doubles } = scenario;
+      const channel = { kind: 'channel' as const, source: scope.source, channelId: 'sample', conversationId: input.room };
+      const records = () => JSON.parse(storage.getItem(reminderStorageKey) ?? '[]') as Array<{
+        id: string; dueAt: number; sentence: string; task?: string; cron?: string; submittedAt?: number; retryAt?: number;
+        channel: { conversationId?: string };
+      }>;
       const runtime = new ReminderRuntime({
-        desktopDeliver: async () => {
-          throw Error('Unexpected desktop delivery');
-        },
+        desktopDeliver: async () => { throw Error('Unexpected desktop delivery'); },
       });
+      let resolveNext: (() => void) | undefined;
+      const nextSend = () => new Promise<void>((resolve) => { resolveNext = resolve; });
       try {
-        let submitted!: () => void;
-        const delivery = new Promise<void>((resolve) => {
-          submitted = resolve;
-        });
         runtime.registerChannel('sample', (record) => {
           if (record.channel.kind !== 'channel') throw Error('Unexpected channel');
+          if (record.task) {
+            if (record.task === input.report.failTask) throw Error('report failed');
+            if (record.task !== input.report.task) throw Error('Unexpected report');
+            observed.sent.push({ room: record.channel.conversationId, text: input.report.reply });
+            resolveNext?.();
+            resolveNext = undefined;
+            return { sentence: input.report.reply };
+          }
           observed.sent.push({ room: record.channel.conversationId, text: record.sentence });
-          submitted();
+          resolveNext?.();
+          resolveNext = undefined;
           return doubles.send;
         });
-        const { id } = runtime.add(Date.now() + input.afterMs, input.text, {
-          kind: 'channel',
-          source: scope.source,
-          channelId: 'sample',
-          conversationId: input.room,
-        });
-        await delivery;
+        const once = nextSend();
+        const { id } = runtime.add(Date.now() + input.afterMs, input.text, channel);
+        const hiddenAfterSave = observed.sent.length === 0;
+        await once;
         await new Promise((resolve) => setImmediate(resolve));
-        const pending = () =>
-          JSON.parse(storage.getItem(reminderStorageKey) ?? '[]').some(
-            (r: { id: string; submittedAt?: number }) => r.id === id && r.submittedAt !== undefined,
-          );
-        observed.pendingBeforeAck = pending();
+        observed.pendingBeforeAck = records().some((record) => record.id === id && record.submittedAt !== undefined);
         runtime.confirmDelivery(id, doubles.acknowledge, scope.source);
-        observed.pendingAfterAck = JSON.parse(storage.getItem(reminderStorageKey) ?? '[]').some(
-          (record: { id: string }) => record.id === id,
-        );
+        observed.pendingAfterAck = records().some((record) => record.id === id);
+        const countdownReady = nextSend();
+        const countdownDue = Date.now() + input.afterMs;
+        const countdown = runtime.add({ dueAt: countdownDue, sentence: input.countdown.sentence }, channel);
+        await countdownReady;
+        const storedSentence = records().find((record) => record.id === countdown.id)?.sentence ?? '';
+        runtime.confirmDelivery(countdown.id, true, scope.source);
+        runtime.add({ id: 'report-fail', dueAt: Date.now() + input.afterMs, task: input.report.failTask }, channel);
+        const failStarted = Date.now();
+        let failed = records().find((record) => record.id === 'report-fail');
+        while (failed?.retryAt === undefined) {
+          if (Date.now() - failStarted > 1000) throw Error('Failed report was delivered or not retained');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          failed = records().find((record) => record.id === 'report-fail');
+        }
+        const reportReady = nextSend();
+        const report = runtime.add({ dueAt: Date.now() + input.afterMs, task: input.report.task }, channel);
+        await reportReady;
+        await new Promise((resolve) => setImmediate(resolve));
+        runtime.confirmDelivery(report.id, true, scope.source);
+        const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        const laterParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: zone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+        }).formatToParts(Date.now() + 30 * 60_000);
+        const part = (type: string) => Number(laterParts.find((item) => item.type === type)?.value);
+        const recurring = runtime.add({
+          schedule: { frequency: 'daily', hour: part('hour'), minute: part('minute') },
+          sentence: input.recurring.sentence,
+        }, channel);
+        const saved = records().find((record) => record.id === recurring.id);
+        observed.result = {
+          hiddenAfterSave,
+          countdown: { storedSentence },
+          failedReport: { task: failed?.task, pending: failed?.submittedAt === undefined },
+          recurring: { sentence: saved?.sentence, dueAt: saved?.dueAt, cron: saved?.cron, room: saved?.channel.conversationId },
+        };
       } finally {
         runtime.dispose();
       }

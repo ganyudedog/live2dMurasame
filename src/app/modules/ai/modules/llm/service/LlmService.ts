@@ -9,7 +9,7 @@ import { parseStage2Reply, SentenceStreamParser, type ParsedSentence } from '../
 import type { ActionCapability } from '../../../../live2d/modules/actions/domain/types';
 import type { ReasoningEffort, ReasoningSummaryEvent, Stage2AskResult, Stage2LLMConfig } from '../domain/types';
 import type { GenerationProgress } from '../domain/action-catalog/generation';
-import { runSkillLoop } from '../application/skillLoop';
+import { runSkillLoop, type ReminderToolRequest } from '../application/skillLoop';
 import { createPresenceRuntime, type PresenceRuntimeOptions } from '../infrastructure/presenceRuntime';
 import type { CommandSession } from '../../../../../../../shared/cli/contracts';
 
@@ -33,12 +33,12 @@ interface Stage2AskOptions {
   presenceLine?: string;
   /** 主动开口的提示，不冠以「用户输入」。 */
   cue?: boolean;
-  reminderChannel?: { kind: 'desktop'; onReminder: (dueAt: number, sentence: string, speakText?: string) => Promise<unknown> | unknown } | {
+  reminderChannel?: { kind: 'desktop'; onReminder: (request: ReminderToolRequest) => Promise<unknown> | unknown } | {
     kind: 'channel';
     channelId: string;
     source: string;
     conversationId: string;
-    onReminder: (dueAt: number, sentence: string, speakText?: string) => Promise<unknown> | unknown;
+    onReminder: (request: ReminderToolRequest) => Promise<unknown> | unknown;
   };
 }
 
@@ -229,7 +229,7 @@ export class LlmService {
             ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
             historyMessages: memoryRuntime.historyMessages,
             reminderSpeakLang: snapshot?.modelConfig?.tts?.enabled ? this.resolveLanguageProfile(snapshot).speakLang : null,
-            onReminder: options.reminderChannel ? (request) => options.reminderChannel?.onReminder(request.dueAt, request.sentence, request.speakText) : undefined,
+            onReminder: options.reminderChannel?.onReminder,
             summarize: snapshot?.globalModelConfig?.memoryModel?.trim()
               ? (system, user, signal) => this.requestMemoryStructured(system, user, signal) : undefined });
           toolsHandled = tools.handled;

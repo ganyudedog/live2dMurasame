@@ -17,7 +17,12 @@ declare module 'registered-case' {
     | { entry: 'conversation.turn'; input: { text: string }; doubles: { reply: string } }
     | {
         entry: 'reminder.deliver';
-        input: Dialogue & { afterMs: number };
+        input: Dialogue & {
+          afterMs: number;
+          countdown: { sentence: string; date: string };
+          report: { task: string; reply: string; failTask: string };
+          recurring: { sentence: string };
+        };
         doubles: { send: boolean | 'submitted'; acknowledge: boolean };
       };
   const fixture: Fixture & {

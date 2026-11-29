@@ -6,6 +6,7 @@ export type {
   ConversationResponse,
   PluginLogger,
   PluginStorage,
+  ReminderRecord,
   PluginDefinition as NapCatPluginDefinition,
   UiRenderContext as NapCatUiContext,
 } from '../../src/app/modules/plugin';

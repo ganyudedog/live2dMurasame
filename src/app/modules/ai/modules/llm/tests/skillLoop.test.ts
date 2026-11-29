@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ReminderRuntime, reminderStorageKey } from '../../reminders/ReminderRuntime';
 import { runSkillLoop, type SkillLoopOptions } from '../application/skillLoop';
 import type { CommandSession } from '../../../../../../../shared/cli/contracts';
 
@@ -136,6 +137,61 @@ describe('progressive skill loop', () => {
     expect(await runSkillLoop({ config: {}, text: 'again', requestId: 'old', session, complete })).toEqual({ handled: true, context: 'previous result' });
     expect(complete).not.toHaveBeenCalled();
   });
+  it('saves a set_reminder without delivering it or inserting a duplicate id', async () => {
+    const memory = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => { memory.set(key, value); },
+      removeItem: (key: string) => { memory.delete(key); },
+    });
+    const delivered: string[] = [];
+    const runtime = new ReminderRuntime({ desktopDeliver: async (sentence) => { delivered.push(sentence); } });
+    const session = setup();
+    const dueAt = Date.now() + 60_000;
+    const complete = vi.fn()
+      .mockResolvedValueOnce(call('set_reminder', { id: 'same', dueAt, sentence: '喝水' }))
+      .mockResolvedValueOnce(call('set_reminder', { id: 'same', dueAt, sentence: '再喝一次' }))
+      .mockResolvedValueOnce({ content: '已经记下' });
+    try {
+      const result = await runSkillLoop({
+        config: {}, text: '一分钟后提醒我喝水', requestId: 'remind', session, complete,
+        onReminder: (request) => runtime.apply(request, { kind: 'desktop' }),
+      });
+      expect(delivered).toEqual([]);
+      expect(result.context).toContain('提醒 id 已存在');
+      const saved = JSON.parse(memory.get(reminderStorageKey) ?? '[]') as Array<{ sentence: string; dueAt: number }>;
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ sentence: '喝水', dueAt });
+    } finally {
+      runtime.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+  it('shows the caller scene and refuses bracket marks copied from history', async () => {
+    const session = setup();
+    const complete = vi.fn<NonNullable<SkillLoopOptions['complete']>>(async (messages) => {
+      const text = JSON.stringify(messages);
+      expect(text).toContain('得意');
+      expect(text).toContain('历史里的方括号不能当作当前可选项');
+      expect(text).toContain('description 完全一致');
+      return { content: '不用工具' };
+    });
+    await runSkillLoop({
+      config: {}, text: '每天早上九点半喊我起床', requestId: 'scene', session, complete,
+      scenePrompt: '[可选]\n[{"description":"得意"}]',
+    });
+    expect(complete).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the coordinator prompt unchanged when the caller supplies no scene', async () => {
+    const session = setup();
+    const complete = vi.fn<NonNullable<SkillLoopOptions['complete']>>(async (messages) => {
+      expect(JSON.stringify(messages)).not.toContain('历史里的方括号不能当作当前可选项');
+      return { content: '普通聊天' };
+    });
+    await runSkillLoop({ config: {}, text: '你好', requestId: 'plain', session, complete });
+  });
+
   it('bounds the autonomous loop instead of running indefinitely', async () => {
     const session = setup();
     const complete = vi.fn(async () => call('loadSkill', { name: 'settings' }));

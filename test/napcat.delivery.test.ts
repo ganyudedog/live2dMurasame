@@ -486,3 +486,68 @@ it('admits an allowlisted private sender, resolves a quote and sends labelled me
     await client.dispose();
   }
 });
+
+const dueTask = {
+  id: 'reminder-task',
+  dueAt: 1,
+  sentence: '',
+  task: '写一份早报',
+  channel: {
+    kind: 'channel' as const,
+    channelId: 'qq',
+    source: 'plugin:live2d.napcat-bridge',
+    conversationId: 'qq:group:30003',
+  },
+};
+
+it('does not start a due task while a QQ turn is already admitted', async () => {
+  let release!: () => void;
+  const { client, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    turn.emit({ status: 'done', text: '收到' });
+  });
+  try {
+    socket.receive(group('ai hi'));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    const started = submissions.length;
+    await expect(client.deliverReminder(dueTask)).resolves.toBe(false);
+    expect(submissions).toHaveLength(started);
+    expect(submissions.some((item) => item.text === dueTask.task)).toBe(false);
+    release();
+    await vi.waitFor(() => expect(socket.sent.length).toBeGreaterThan(0));
+  } finally {
+    await client.dispose();
+  }
+});
+
+it('generates a due task on the open channel and then delivers that reply', async () => {
+  let release!: () => void;
+  const { client, socket, submissions } = await setup(undefined, async (_options, request, turn) => {
+    if (request.text !== dueTask.task) {
+      turn.emit({ status: 'done', text: '收到' });
+      return;
+    }
+    expect(request.systemPrompt).toContain('QQ');
+    await new Promise<void>((resolve) => {
+      release = () => {
+        turn.emit({ status: 'done', text: '今天先出门', speakText: '出门' });
+        resolve();
+      };
+    });
+  });
+  try {
+    const pending = client.deliverReminder(dueTask);
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    expect(submissions.some((item) => item.text === dueTask.task)).toBe(true);
+    await expect(client.sendReminder('另一条', 'reminder-other', dueTask.channel.conversationId)).resolves.toBe(false);
+    release();
+    await expect(pending).resolves.toEqual({ sentence: '今天先出门', speakText: '出门' });
+    await vi.waitFor(() => expect(socket.sent).toContainEqual(expect.objectContaining({
+      action: 'send_group_msg',
+      params: { group_id: '30003', message: [{ type: 'text', data: { text: '今天先出门' } }] },
+    })));
+    expect(socket.sent.some((item) => JSON.stringify(item.params).includes(dueTask.task))).toBe(false);
+  } finally {
+    await client.dispose();
+  }
+});

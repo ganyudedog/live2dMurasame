@@ -7,7 +7,7 @@ import { ConversationLanes } from './inbound';
 import { isQqUserId, privateUserAllowlist, type BridgeDirectory } from './directory';
 import { loadStickerLabels, syncStickerCatalog, type StickerRule } from './stickers/catalog';
 import { stickerPrompt } from './stickers/prompt';
-import { mapStickerReply } from './stickers/reply';
+import { stickerMessage } from './stickers/reply';
 import { normalizeInteractionSettings, type NapCatSettings } from './settings';
 import type { BridgeRuntimeStatus } from './status';
 import type {
@@ -16,6 +16,7 @@ import type {
   ConversationResponse,
   PluginLogger,
   PluginStorage,
+  ReminderRecord,
 } from './types';
 
 type Message = NonNullable<ReturnType<typeof readMessage>>;
@@ -44,6 +45,10 @@ export class NapCatClient {
   private settings: NapCatSettings;
   private directory: BridgeDirectory;
   private stopped = false;
+  /** QQ 账号。收藏表情按这个账号读取；生命周期或消息到达前，存储里只有一个账号时用那一个。 */
+  private account = '';
+  /** 已经收下、尚未把正文放进提醒发件箱的到点任务。 */
+  private reserved = 0;
   private connectionGeneration = 0;
   private reopen = false;
   private readonly options: Options;
@@ -108,7 +113,7 @@ export class NapCatClient {
     this.refreshChannel();
   }
   private refreshChannel() {
-    if (!this.reopen || this.stopped || this.admissions.size) return;
+    if (!this.reopen || this.stopped || this.admissions.size || this.reserved) return;
     this.reopen = false;
     this.openChannel();
   }
@@ -145,6 +150,7 @@ export class NapCatClient {
       });
   }
   private async refreshStickers(account: string) {
+    this.account = account;
     const generation = this.connectionGeneration;
     const result = await this.socket.request('fetch_custom_face', { count: 200 }, 3000);
     if (!result.ok || !Array.isArray(result.data)) return;
@@ -198,13 +204,8 @@ export class NapCatClient {
   private async submit(admission: Admission) {
     const { message } = admission;
     if (this.stopped || (await this.outbox.hasReply(message.requestId))) return;
-    const labels = await loadStickerLabels(this.options.storage);
-    admission.stickers = Object.entries(labels[message.self] ?? {})
-      .map(([id, item]) => ({ id, ...item }))
-      .filter(
-        (item) => /^[a-f0-9]{16}$/.test(item.id) && item.description.trim() && /^https?:\/\//.test(item.url),
-      )
-      .slice(0, 12);
+    this.account = message.self;
+    admission.stickers = await this.labeledStickers(message.self);
     const relationship = this.directory.ownerUserId
       ? await this.options.ai.getRelationship?.().catch(() => null)
       : null;
@@ -268,12 +269,7 @@ export class NapCatClient {
       release();
       return;
     }
-    const mapped = mapStickerReply(response.text, admission.stickers);
-    const marker = /\[\[sticker:([a-f0-9]{16})\]\]$/.exec(mapped);
-    const text = marker ? mapped.slice(0, marker.index).trim() : mapped;
-    const message: Segment[] = text ? [{ type: 'text', data: { text } }] : [];
-    const image = admission.stickers.find((item) => item.id === marker?.[1]);
-    if (image) message.push({ type: 'image', data: { file: image.url } });
+    const message: Segment[] = stickerMessage(response.text, admission.stickers);
     if (!message.length) {
       release();
       return;
@@ -289,15 +285,90 @@ export class NapCatClient {
       .finally(release);
   }
   async sendReminder(text: string, id: string, conversationId: string): Promise<false | 'submitted'> {
-    if (this.stopped || this.admissions.size || !/^qq:(user|group):[1-9]\d{4,19}$/.test(conversationId))
-      return false;
-    await this.outbox.enqueue({
+    if (this.blocked(conversationId)) return false;
+    await this.enqueueReminder(text, id, conversationId);
+    return 'submitted';
+  }
+  async deliverReminder(record: ReminderRecord, signal?: AbortSignal): Promise<false | 'submitted' | { sentence: string; speakText?: string }> {
+    const conversationId = record.channel.kind === 'channel' ? record.channel.conversationId : '';
+    if (record.channel.kind !== 'channel' || !this.channel || this.blocked(conversationId)) return false;
+    const task = record.task?.trim();
+    if (!task) return this.sendReminder(record.sentence, record.id, conversationId);
+    this.reserved += 1;
+    try {
+      if (signal?.aborted || this.stopped) return false;
+      const generated = await this.composeReminder(task, conversationId, signal, record);
+      if (signal?.aborted || this.stopped) return false;
+      await this.enqueueReminder(generated.sentence, record.id, conversationId);
+      return generated.speakText ? generated : { sentence: generated.sentence };
+    } finally {
+      this.reserved -= 1;
+      this.refreshChannel();
+    }
+  }
+  private blocked(conversationId: string) {
+    return this.stopped || this.reserved > 0 || this.admissions.size > 0 || !/^qq:(user|group):[1-9]\d{4,19}$/.test(conversationId);
+  }
+  private async labeledStickers(account: string): Promise<StickerRule[]> {
+    if (!account) return [];
+    const labels = await loadStickerLabels(this.options.storage);
+    return Object.entries(labels[account] ?? {})
+      .map(([id, item]) => ({ id, ...item }))
+      .filter((item) => /^[a-f0-9]{16}$/.test(item.id) && item.description.trim() && /^https?:\/\//.test(item.url))
+      .slice(0, 12);
+  }
+  private async reminderStickers() {
+    if (this.account) return this.labeledStickers(this.account);
+    const labels = await loadStickerLabels(this.options.storage);
+    const accounts = Object.keys(labels);
+    return accounts.length === 1 ? this.labeledStickers(accounts[0]) : [];
+  }
+  private async enqueueReminder(text: string, id: string, conversationId: string) {
+    const message = stickerMessage(text, await this.reminderStickers());
+    return this.outbox.enqueue({
       id,
       conversationId,
-      message: [{ type: 'text', data: { text } }],
+      message: message.length ? message : [{ type: 'text', data: { text } }],
       reminder: true,
     });
-    return 'submitted';
+  }
+  private composeReminder(task: string, conversationId: string, signal: AbortSignal | undefined, record: ReminderRecord) {
+    const channel = this.channel;
+    if (!channel) return Promise.reject(Error('频道未打开'));
+    const requestId = `reminder_${crypto.randomUUID()}`;
+    const sender = (record as ReminderRecord & { history?: { sender?: { id: string; displayName?: string } } }).history?.sender;
+    return new Promise<{ sentence: string; speakText?: string }>((resolve, reject) => {
+      let settled = false;
+      const stop = channel.onResponse((response) => {
+        if (response.requestId !== requestId || response.status === 'streaming') return;
+        if (response.status === 'done' && response.text.trim())
+          finish(() => resolve({ sentence: response.text, ...(response.speakText ? { speakText: response.speakText } : {}) }));
+        else finish(() => reject(Error('未生成提醒正文')));
+      });
+      const abort = () => {
+        channel.cancel(requestId);
+        finish(() => reject(Error('取消')));
+      };
+      const finish = (run: () => void) => {
+        if (settled) return;
+        settled = true;
+        stop();
+        signal?.removeEventListener('abort', abort);
+        run();
+      };
+      if (signal?.aborted) {
+        finish(() => reject(Error('取消')));
+        return;
+      }
+      signal?.addEventListener('abort', abort, { once: true });
+      const scene = this.settings.systemPrompt.trim();
+      const accepted = channel.sendText({
+        text: task, requestId, conversationId, interactionKey: conversationId,
+        ...(scene ? { systemPrompt: scene } : {}),
+        ...(sender ? { sender } : {}),
+      });
+      if (!accepted.accepted) finish(() => reject(Error('频道未收下')));
+    });
   }
   async dispose() {
     this.stopped = true;

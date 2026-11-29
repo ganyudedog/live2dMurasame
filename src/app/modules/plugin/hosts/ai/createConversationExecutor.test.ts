@@ -32,6 +32,7 @@ describe('plugin conversation persona injection', () => {
       requestId: 'request-remote',
       parent: { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) },
     }));
+    expect(vi.mocked(runSkillLoop).mock.lastCall?.[0]).not.toHaveProperty('scenePrompt');
     expect(loadRecentTurns).toHaveBeenCalled();
     expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({ userText: '开发任务', assistantText: '你好', toolContext: 'accepted task-remote' }));
     expect(requestStage2LLM).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toolContext: 'accepted task-remote' }));
@@ -340,6 +341,20 @@ describe('plugin conversation persona injection', () => {
       sender: { id: '2655314552', displayName: '南柯一梦' },
       archive: { platform: 'qq', scope: 'group', id: '30003' },
     }));
+  });
+
+  it('passes the scene already given to the reply model into the tool coordinator', async () => {
+    const scene = '[可选 QQ 收藏表情]\n[{"description":"得意"}]';
+    vi.stubGlobal('window', { MemoryAPI: { appendConversation: vi.fn(), loadRecentTurns: vi.fn() }, CliAPI: { open: vi.fn(async () => 'session'), close: vi.fn(async () => {}), reply: vi.fn(async () => {}) } });
+    vi.mocked(runSkillLoop).mockResolvedValueOnce({ handled: false, context: '' });
+    const config = { activeModelPath: '/model', globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'key' } } as unknown as ConfigService;
+    const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ record: vi.fn(), end: vi.fn(), fail: vi.fn(), traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) }), dispose: vi.fn() }) } } as unknown as LogService;
+    await createDefaultConversationExecutor(config, log)(
+      { source: 'plugin:live2d.napcat-bridge', conversationId: 'qq:user:2655314552', interaction: { mode: 'queue' } },
+      { text: '每天早上九点半喊我起床', sender: { id: '2655314552' }, systemPrompt: scene },
+      { requestId: 'scene-request', channelId: 'channel', conversationId: 'qq:user:2655314552', signal: new AbortController().signal, emit: vi.fn() },
+    );
+    expect(runSkillLoop).toHaveBeenCalledWith(expect.objectContaining({ scenePrompt: scene }));
   });
 });
 

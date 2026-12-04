@@ -8,6 +8,7 @@ import type { Live2dService } from '@app/modules/live2d/service/Live2dService';
 import type { AiService } from '@app/modules/ai/service/AiService';
 import { ReminderRuntime, type ReminderChannelDelivery } from '@app/modules/ai/modules/reminders/ReminderRuntime';
 import type { PluginHostApiMap, PluginWindowKind } from '../types';
+import { receiveTaskReports } from './ai/taskReports';
 import { AiHost } from './ai/AiHost';
 import { createDefaultConversationExecutor } from './ai/createConversationExecutor';
 import { createControlPanelHost } from './control-panel/ControlPanelHost';
@@ -88,6 +89,7 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
         userAddress: typeof userAddress === 'string' ? userAddress.trim() : '' };
     },
   );
+  const stopReports = deps.windowKind === 'pet' && deps.ai ? receiveTaskReports(ai, deps.ai, deps.log) : undefined;
   const reminders = reminderRuntime ? {
     add: (dueAt: number, sentence: string, channel?: { readonly kind: 'desktop' } | { readonly kind: 'channel'; readonly channelId: string; readonly source: string; readonly conversationId: string }) => reminderRuntime.add(dueAt, sentence, channel ?? { kind: 'desktop' }),
     registerChannel: (channelId: string, deliver: ReminderChannelDelivery) => reminderRuntime.registerChannel(channelId, deliver),
@@ -108,6 +110,7 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
   return {
     hosts,
     dispose() {
+      stopReports?.();
       ai.dispose();
       reminderRuntime?.dispose();
     },

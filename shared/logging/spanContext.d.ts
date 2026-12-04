@@ -50,3 +50,5 @@ export function createObservability(options: {
   sink: (span: SpanRecord) => void;
   known: Set<string>;
 }): Observability;
+
+export function eventAttributes(event: string, data: unknown): Record<string, number | string> | undefined;

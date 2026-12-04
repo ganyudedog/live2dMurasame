@@ -1,6 +1,6 @@
 import { isBoundaryName, type BoundaryName } from '../../../shared/logging/boundaryTrace.js';
 import { exportBoundaryCall, exportSpan, flushSpans } from '../../../shared/logging/exportBoundaryTrace.js';
-import { spanAttributes, type SpanRecord } from '../../../shared/logging/spanContext.js';
+import { eventAttributes, spanAttributes, type SpanRecord } from '../../../shared/logging/spanContext.js';
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -54,15 +54,13 @@ export class BackendLogService {
   mirrorRenderer(event: { sender?: { id?: number } } | null | undefined, payload: Record<string, unknown> = {}): void {
     if (!isRecord(payload) || payload.kind === 'policy.patch') return;
     if (payload.kind === 'boundary' && typeof payload.traceId === 'string' && isBoundaryName(payload.boundary) && Array.isArray(payload.events)) {
-      const events: Array<{ event: string; at: number; attributes?: Record<string, number> }> = [];
+      const events: Array<{ event: string; at: number; attributes?: Record<string, number | string> }> = [];
       for (const item of payload.events) {
         if (!isRecord(item) || typeof item.event !== 'string') continue;
         this.lineage(payload.traceId, payload.boundary, item.event, 'renderer');
         if (typeof item.at === 'number' && Number.isFinite(item.at)) {
           const data = item.attributes;
-          const attributes = item.event === 'conversation.images' && isRecord(data)
-            && typeof data.imageCount === 'number' && typeof data.imageBytes === 'number'
-            ? { imageCount: data.imageCount, imageBytes: data.imageBytes } : undefined;
+          const attributes = eventAttributes(item.event, data);
           events.push({ event: item.event, at: item.at, ...(attributes ? { attributes } : {}) });
         }
       }

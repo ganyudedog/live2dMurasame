@@ -91,6 +91,11 @@ export class NapCatClient {
   private openChannel() {
     const channel = this.options.ai.openChannel({
       source: 'napcat',
+      deliverReport: async report => {
+        if (!this.account || !report.requestId.startsWith(this.account + ':') || this.blocked(report.conversationId)) return 'pending';
+        return this.outbox.deliverReport({ id: report.id, conversationId: report.conversationId,
+          message: [{ type: 'text', data: { text: report.text } }] });
+      },
       conversationId: 'qq',
       interaction: normalizeInteractionSettings(this.settings),
       displayLang: this.settings.displayLang,
@@ -206,7 +211,7 @@ export class NapCatClient {
     if (this.stopped || (await this.outbox.hasReply(message.requestId))) return;
     this.account = message.self;
     admission.stickers = await this.labeledStickers(message.self);
-    const relationship = this.directory.ownerUserId
+    const relationship = message.archive.scope === 'private' && message.sender.id === this.directory.ownerUserId
       ? await this.options.ai.getRelationship?.().catch(() => null)
       : null;
     const quoted = message.replyId
@@ -252,6 +257,8 @@ export class NapCatClient {
       interactionKey: message.conversationId,
       sender: message.sender,
       memoryArchive: message.archive,
+      occurredAt: message.occurredAt,
+      receivedAt: message.receivedAt,
       isOwner: owner,
       ...(owner ? { personalMemory: { userText: message.text } } : {}),
       reasoningEffort: this.settings.reasoningEffort,
@@ -265,6 +272,12 @@ export class NapCatClient {
     if (!admission?.release || response.status === 'streaming') return;
     const release = admission.release;
     admission.release = undefined;
+    if (response.status === 'error' && response.diagnosticId) {
+      void this.outbox.enqueue({ id: response.requestId, conversationId: admission.message.conversationId,
+        message: [{ type: 'text', data: { text: `这轮对话处理失败。（${response.diagnosticId}）` } }], parent: response.trace,
+      }).catch(() => this.options.logger.error('outbox.enqueue.failed')).finally(release);
+      return;
+    }
     if (response.status !== 'done' || !response.text.trim()) {
       release();
       return;

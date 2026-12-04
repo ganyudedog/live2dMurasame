@@ -28,10 +28,10 @@ describe('Feishu channel', () => {
     const stopService = startService(storage, report);
     storage.set('settings', { enabled: true, appId: 'demo', appSecret: 'example' });
     const sendText = vi.fn(() => ({ accepted: true }));
-    let respond;
+    let respond, deliverReport;
     const channel = { sendText, onResponse: fn => { respond = fn; return () => {}; }, dispose: vi.fn() };
     const disposers = [];
-    const context = { windowKind: 'pet', host: { ai: { openChannel: () => channel } }, storage, subscriptions: { add: fn => disposers.push(fn) }, logger: { warn: vi.fn() } };
+    const context = { windowKind: 'pet', host: { ai: { openChannel: options => { deliverReport = options.deliverReport; return channel; } } }, storage, subscriptions: { add: fn => disposers.push(fn) }, logger: { warn: vi.fn() } };
     try {
       await feishuPlugin.activate(context);
       const message = { messageId: 'om_in', chatId: 'oc_chat', senderId: 'owner', content: 'hello', chatType: 'group', mentionedBot: false };
@@ -68,6 +68,14 @@ describe('Feishu channel', () => {
       storage.set('reply.om_in', { messageId: 'om_in', text: 'done' });
       sdk.handlers.get('reconnected')();
       expect(sdk.reply).toHaveBeenCalledTimes(2);
+      const taskReport = { id: 'result_one', requestId: 'feishu:om_in', conversationId: 'oc_chat', text: '任务已完成' };
+      sdk.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_report' } });
+      await deliverReport(taskReport);
+      await vi.waitFor(() => expect(storage.get('delivery.result_one')).toEqual({ replyMessageId: 'om_report' }));
+      expect(await deliverReport(taskReport)).toEqual({ accepted: true, receiptId: 'om_report' });
+      expect(sdk.reply.mock.calls[2][0].path).toEqual({ message_id: 'om_in' });
+      expect(sdk.reply.mock.calls[2][0].data.uuid).not.toBe(sdk.reply.mock.calls[0][0].data.uuid);
+      expect(sdk.reply).toHaveBeenCalledTimes(3);
       for (const [status, text, expected] of [
         ['error', '', '这轮对话处理失败。'],
         ['cancelled', '', '这轮对话已取消。'],

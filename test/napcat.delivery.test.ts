@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { receiveTaskReports } from '../src/app/modules/plugin/hosts/ai/taskReports';
 import { NapCatClient } from '../plugins/napcat/NapCatClient';
 import { DEFAULT_NAPCAT_SETTINGS } from '../plugins/napcat/settings';
 import { EMPTY_DIRECTORY } from '../plugins/napcat/directory';
@@ -125,7 +126,7 @@ async function setup(storage = new MemoryPluginStorage(), execute?: PluginConver
   });
   await client.start();
   Socket.current.open();
-  return { client, channel, storage, spans, submissions, confirm, socket: Socket.current };
+  return { client, channel, storage, spans, submissions, confirm, scheduler, config, log, socket: Socket.current };
 }
 function modelTools() {
   for (const [name, args] of [
@@ -184,6 +185,72 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
     client.dispose();
   }
 });
+it.each([
+  ['completed', '是。\n核对完成。'], ['failed', '原线程已被占用，本次任务未启动。'], ['unknown', '执行结果待核实。'],
+  ['needs_approval', '{"operation":"读取目录","approvalId":"approval-1"}'],
+])('returns the %s result through the original QQ route and remembers its receipt after reload', async (status, detail) => {
+  const { client, scheduler, log, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
+    turn.emit({ status: 'done', text: '任务已受理' });
+  });
+  const results = new Map<string, unknown>();
+  let changed: ((key: string) => void) | undefined;
+  const api = {
+    get: async (_scope: string, key: string) => results.get(key),
+    set: async (_scope: string, key: string, value: unknown) => { results.set(key, value); },
+    onChanged: (_scope: string, listener: (key: string) => void) => { changed = listener; return () => { changed = undefined; }; },
+  };
+  vi.stubGlobal('window', { ...window, PluginStorageAPI: api });
+  const desktop = { deliverReminder: vi.fn() };
+  let stop = () => {};
+  try {
+    socket.receive(group('ai 请开始'));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    socket.ack(0, 'ok');
+    const report = { id: 'report1', taskId: 'task1', status, detail,
+      source: 'napcat', channelKey: 'qq', requestId: submissions[0].requestId, conversationId: 'qq:group:30003' };
+    results.set('reports', [report, report]);
+    const generations = vi.mocked(requestStage2LLM);
+    generations.mockClear();
+    results.set('text.report1', '旧生成文本：请补充审批人');
+    stop = receiveTaskReports(scheduler, desktop, log);
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
+    expect(socket.sent[1]).toMatchObject({ action: 'send_group_msg', params: { group_id: '30003',
+      message: [{ type: 'text', data: { text: detail } }] } });
+    socket.receive({ echo: socket.sent[1].echo, status: 'ok', retcode: 0, data: { message_id: 987 } });
+    await tick();
+    changed?.('reports');
+    await vi.waitFor(() => expect(results.get('accepted.report1')).toEqual({ accepted: true, receiptId: '987' }));
+    stop();
+    stop = receiveTaskReports(scheduler, desktop, log);
+    await tick();
+    expect(socket.sent).toHaveLength(2);
+    expect(desktop.deliverReminder).not.toHaveBeenCalled();
+    expect(generations).not.toHaveBeenCalled();
+  } finally { stop(); await client.dispose(); }
+});
+
+it.each([true, false])('handles two final-generation attempts after one tool execution (recovers=%s)', async recovers => {
+  modelTools();
+  const { requestStage2LLM: realGeneration } = await vi.importActual<typeof import('../src/app/modules/ai/modules/llm/infrastructure/llmClient')>(
+    '../src/app/modules/ai/modules/llm/infrastructure/llmClient');
+  vi.mocked(requestStage2LLM).mockImplementationOnce((cfg, req) => {
+    const stream = (text: string) => [{ choices: [{ delta: { content: text } }] }];
+    complete.mockResolvedValueOnce(stream(' ')).mockResolvedValueOnce(stream(recovers ? '{"sentences":[{"display_text":"收到"}]}' : ''));
+    return realGeneration(cfg, req);
+  });
+  const { client, socket, spans } = await setup();
+  try {
+    socket.receive(group('AI, 查询配置'));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    expect(socket.sent[0].action).toBe('send_group_msg');
+    expect(JSON.stringify(socket.sent[0].params)).toContain(recovers ? '收到' : '处理失败');
+    expect(spans.filter(s => s.name === 'cli.invoke')).toHaveLength(1);
+    const attempts = spans.find(s => s.name === 'plugin.conversation')?.events?.filter(e => e.name === 'llm.generation.attempt');
+    expect(attempts?.map(e => e.attributes?.reason)).toEqual(['empty', recovers ? 'completed' : 'empty']);
+    socket.ack(0, 'ok');
+  } finally { await client.dispose(); }
+});
+
 it.each(['rejected', 'error', 'cancelled', 'empty', 'outbox write failure'] as const)(
   'admits a redelivered message after %s and deduplicates its queued reply',
   async (failure) => {

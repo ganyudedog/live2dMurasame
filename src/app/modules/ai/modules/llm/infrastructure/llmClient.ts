@@ -75,7 +75,7 @@ export const requestStage2LLM = async (
 
   imageStats(req.images);
   const prompt = buildStage2UserPrompt({
-    historyMessages: req.historyMessages, speechEnabled: req.speechEnabled, displayLang: req.displayLang, speakLang: req.speakLang ?? undefined,
+    occurredAt: req.occurredAt, historyMessages: req.historyMessages, speechEnabled: req.speechEnabled, displayLang: req.displayLang, speakLang: req.speakLang ?? undefined,
     userText: req.userText, memoryContext: req.memoryContext, toolContext: req.toolContext, presenceLine: req.presenceLine, cue: req.cue,
   });
   const requestBody = {
@@ -111,87 +111,94 @@ export const requestStage2LLM = async (
       req.captureBenchmark(JSON.stringify({ request: requestBody, question: req.userText, toolContext: req.toolContext ?? '', reference }));
     }
   };
-  const timeoutSignal = withTimeoutSignal(timeoutMs);
-  const signal = req.signal && timeoutSignal
-    ? AbortSignal.any([req.signal, timeoutSignal])
-    : req.signal ?? timeoutSignal;
-  signal?.throwIfAborted();
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    signal?.throwIfAborted();
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    req.signal?.throwIfAborted();
+    const timeout = withTimeoutSignal(timeoutMs);
+    const signal = timeout && req.signal ? AbortSignal.any([timeout, req.signal]) : timeout ?? req.signal;
+    const started = performance.now();
+    let length = 0;
     let reference: string;
     let usage = readPromptUsage(null);
-    if (req.stream) {
-      // 流式模式：增量拼接 JSON 文本，尽早把可见文本回推给 UI。
-      const stream = await client.chat.completions.create(
-        {
-          ...requestBody,
-          stream: true,
-          stream_options: { include_usage: true },
-        },
-        {
-          signal,
-        },
-      );
-
-      let rawText = '', pendingText = '', reasoning = '';
-      let reasoningIndex = 0;
-      const publish = (text: string) => {
-        if (!text) return;
-        const deltaText = req.images?.length ? redactImageData(text, req.images) : text;
-        rawText += deltaText;
-        req.onStreamDelta?.({ deltaText, aggregateText: rawText });
-      };
-      for await (const chunk of stream) {
-        signal?.throwIfAborted();
-        // 最后的 usage 帧可以没有 choices，必须在过滤文本之前读取。
-        if (chunk.usage) usage = readPromptUsage(chunk.usage);
-        const chunkDelta = chunk.choices?.[0]?.delta as { content?: string; reasoning_summary?: string } | undefined;
-        const reasoningDelta = chunkDelta?.reasoning_summary ?? '';
-        if (reasoningDelta) {
-          if (req.images?.length) reasoning += reasoningDelta;
-          else emitReasoning(reasoningDelta, req.onReasoningSummary, reasoningIndex++);
-        }
-        const delta = chunkDelta?.content ?? '';
-        if (delta && req.images?.length) {
-          // Image data cannot cross a JSON quote. Flush through the last quote or structural delimiter outside the payload.
-          const end = Math.max(delta.lastIndexOf('"'), delta.lastIndexOf('}'), delta.lastIndexOf(']')) + 1;
-          if (end) {
-            publish(pendingText + delta.slice(0, end));
-            pendingText = delta.slice(end);
-          } else pendingText += delta;
-        } else publish(delta);
-        if (chunk.choices?.[0]?.finish_reason === 'length') throw new Error('LLM 回复被截断');
-      }
-      signal?.throwIfAborted();
-      publish(pendingText);
-      if (reasoning) emitReasoning(redactImageData(reasoning, req.images), req.onReasoningSummary, reasoningIndex);
-
-      reference = rawText;
-    } else {
-      const response = await client.chat.completions.create(requestBody, { signal });
-      signal?.throwIfAborted();
-      const choice = response.choices?.[0];
-      if (choice?.finish_reason === 'length') throw new Error('LLM 回复被截断');
-      const message = choice?.message as { content?: string; reasoning_summary?: string } | undefined;
-      const clean = (text: string) => req.images?.length ? redactImageData(text, req.images) : text;
-      emitReasoning(clean(message?.reasoning_summary ?? ''), req.onReasoningSummary, 0);
-      reference = clean(message?.content ?? '');
-      usage = readPromptUsage(response.usage);
-    }
-
-    signal?.throwIfAborted();
-    const rawText = reference.trim();
+    let reason = 'transport';
     try {
+      if (req.stream) {
+        // 流式模式：增量拼接 JSON 文本，尽早把可见文本回推给 UI。
+        const stream = await client.chat.completions.create(
+          {
+            ...requestBody,
+            stream: true,
+            stream_options: { include_usage: true },
+          },
+          {
+            signal,
+          },
+        );
+
+        let rawText = '', pendingText = '', reasoning = '';
+        let reasoningIndex = 0;
+        const publish = (text: string) => {
+          if (!text) return;
+          const deltaText = req.images?.length ? redactImageData(text, req.images) : text;
+          rawText += deltaText;
+          length = rawText.length;
+          req.onStreamDelta?.({ deltaText, aggregateText: rawText });
+        };
+        for await (const chunk of stream) {
+          signal?.throwIfAborted();
+          // 最后的 usage 帧可以没有 choices，必须在过滤文本之前读取。
+          if (chunk.usage) usage = readPromptUsage(chunk.usage);
+          const chunkDelta = chunk.choices?.[0]?.delta as { content?: string; reasoning_summary?: string } | undefined;
+          const reasoningDelta = chunkDelta?.reasoning_summary ?? '';
+          if (reasoningDelta) {
+            if (req.images?.length) reasoning += reasoningDelta;
+            else emitReasoning(reasoningDelta, req.onReasoningSummary, reasoningIndex++);
+          }
+          const delta = chunkDelta?.content ?? '';
+          if (delta && req.images?.length) {
+            // Image data cannot cross a JSON quote. Flush through the last quote or structural delimiter outside the payload.
+            const end = Math.max(delta.lastIndexOf('"'), delta.lastIndexOf('}'), delta.lastIndexOf(']')) + 1;
+            if (end) {
+              publish(pendingText + delta.slice(0, end));
+              pendingText = delta.slice(end);
+            } else pendingText += delta;
+          } else publish(delta);
+          if (chunk.choices?.[0]?.finish_reason === 'length') throw new Error('LLM 回复被截断');
+        }
+        signal?.throwIfAborted();
+        publish(pendingText);
+        if (reasoning) emitReasoning(redactImageData(reasoning, req.images), req.onReasoningSummary, reasoningIndex);
+
+        reference = rawText;
+      } else {
+        const response = await client.chat.completions.create(requestBody, { signal });
+        signal?.throwIfAborted();
+        const choice = response.choices?.[0];
+        if (choice?.finish_reason === 'length') throw new Error('LLM 回复被截断');
+        const message = choice?.message as { content?: string; reasoning_summary?: string } | undefined;
+        const clean = (text: string) => req.images?.length ? redactImageData(text, req.images) : text;
+        emitReasoning(clean(message?.reasoning_summary ?? ''), req.onReasoningSummary, 0);
+        reference = clean(message?.content ?? '');
+        length = reference.length;
+        usage = readPromptUsage(response.usage);
+      }
+
+      signal?.throwIfAborted();
+      const rawText = reference.trim();
+      reason = rawText ? 'invalid-reply' : 'empty';
       if (!rawText) throw new Error('LLM 返回为空');
       parseStage2Reply(rawText);
+      reason = 'completed';
+      capture(reference);
+      return { rawText, usedModel, usage };
     } catch (error) {
-      if (attempt > 0 || req.hasPublishedSentence?.()) throw error;
+      if (req.signal?.aborted) reason = 'cancelled';
+      else if (timeout?.aborted) reason = 'timeout';
+      else if (error instanceof Error && error.message === 'LLM 回复被截断') reason = 'truncated';
+      if (attempt === 2 || req.signal?.aborted || req.hasPublishedSentence?.() || reason === 'transport') throw error;
       req.onAttemptDiscarded?.();
-      continue;
+    } finally {
+      req.onAttempt?.({ attempt, durationMs: Math.round(performance.now() - started), responseLength: length, reason });
     }
-    capture(reference);
-    return { rawText, usedModel, usage };
   }
   throw new Error('LLM 返回为空');
 };

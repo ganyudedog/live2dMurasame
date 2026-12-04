@@ -1,5 +1,5 @@
 export class LlmMemoryRepository {
-  async loadRecentTurns(payload: { modelPath: string; archive?: PetMemoryArchive }): Promise<PetMemoryTurn[]> {
+  async loadRecentTurns(payload: { modelPath: string; archive?: PetMemoryArchive; includePersonal?: boolean }): Promise<PetMemoryTurn[]> {
     return (await window.MemoryAPI?.loadRecentTurns?.(payload))?.turns ?? [];
   }
 
@@ -8,6 +8,7 @@ export class LlmMemoryRepository {
   }
 
   recallEpisodes(payload: {
+    includePersonal?: boolean;
     archive?: PetMemoryArchive;
     modelPath: string;
     dates: string[];
@@ -19,7 +20,7 @@ export class LlmMemoryRepository {
     return window.MemoryAPI?.recallEpisodes?.(payload);
   }
 
-  appendConversation(payload: { modelPath: string; archive?: PetMemoryArchive; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number }) {
+  appendConversation(payload: { modelPath: string; archive?: PetMemoryArchive; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) {
     return window.MemoryAPI?.appendConversation?.(payload);
   }
 

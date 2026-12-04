@@ -51,6 +51,28 @@ describe('Markdown model memory persistence', () => {
     expect(userOnly.status).toBe('no-match');
   });
 
+  it('merges private owner views, isolates group prompts and orders late writes by the original day', () => {
+    const after = Date.parse('2026-12-02T00:01:00+08:00');
+    const before = after - 120_000;
+    vi.spyOn(Date, 'now').mockReturnValue(after);
+    try {
+      const qq = { platform: 'qq', scope: 'private', id: 'friend' };
+      const feishu = { platform: 'feishu', scope: 'private', id: 'owner' };
+      const group = { platform: 'qq', scope: 'group', id: 'group' };
+      const user = { requestId: 'unique-original', conversationId: 'room', sender: { id: 'user' },
+        userText: '专属档案编号 42', assistantText: '已记下', at: before, receivedAt: before + 10, completedAt: after + 20 };
+      appendModelMemoryConversation(modelPath, { ...user, requestId: 'later', at: after, userText: '第二天', archive: feishu });
+      appendModelMemoryConversation(modelPath, { ...user, archive: qq });
+      appendModelMemoryConversation(modelPath, { ...user, origin: qq, conversationId: JSON.stringify(['qq', 'room']) });
+      expect(loadRecentModelMemoryTurns(modelPath, { archive: qq, includePersonal: true }).turns).toHaveLength(1);
+      expect(loadRecentModelMemoryTurns(modelPath, { archive: feishu, includePersonal: true }).turns.map(t => t.userText)).toEqual(['专属档案编号 42','第二天']);
+      expect(loadRecentModelMemoryTurns(modelPath).turns[0]).toMatchObject({ date: '2026-12-01', time: '23:59:00', origin: qq, completedAt: after + 20 });
+      expect(loadRecentModelMemoryTurns(modelPath, { archive: group, includePersonal: true }).turns).toEqual([]);
+      expect(recallModelMemoryEpisodes(modelPath, { archive: feishu, includePersonal: true, dates: ['2026-12-01'], query: '42' }).text).toContain('专属档案编号');
+      expect(recallModelMemoryEpisodes(modelPath, { archive: group, includePersonal: true, dates: ['2026-12-01'], query: '42' }).text).toBe('');
+    } finally { vi.restoreAllMocks(); }
+  });
+
   it('omits only command-declared transient observations from the saved episode', () => {
     const transient = { command: 'sample.lookup', omitFromEpisode: true, result: '只用于本轮的原文' };
     const retained = { command: 'sample.save', result: 'saved' };
@@ -85,7 +107,7 @@ describe('Markdown model memory persistence', () => {
     Date.now = () => new Date(2026, 9, 20, 18).getTime();
     try {
     let memory: ReturnType<typeof appendModelMemoryConversation> | undefined;
-    for (let index = 1; index <= 9; index++) {
+    for (let index = 1; index <= 13; index++) {
       memory = appendModelMemoryConversation(modelPath, {
         userText: `用户消息 ${index}`,
         assistantText: `角色回复 ${index}`,
@@ -93,25 +115,25 @@ describe('Markdown model memory persistence', () => {
       });
     }
     if (!memory) throw new Error('missing memory');
-    expect(memory.state.conversationCount).toBe(9);
-    expect(memory.pendingThroughCount).toBe(8);
+    expect(memory.state.conversationCount).toBe(13);
+    expect(memory.pendingThroughCount).toBe(12);
     expect(memory.pendingEpisodeText).toContain('【2026-10-20，Asia/Shanghai】');
     expect(memory.pendingEpisodeText).toContain('### 12:01');
     expect(memory.pendingEpisodeText).toContain('用户消息 1');
-    expect(memory.pendingEpisodeText).not.toContain('用户消息 9');
+    expect(memory.pendingEpisodeText).not.toContain('用户消息 13');
     expect(memory.episodes).toHaveLength(0);
     expect(memory.episodeDates).toHaveLength(1);
-    const recalled = recallModelMemoryEpisodes(modelPath, { dates: ['2026-10-20'], query: '用户消息 9' });
+    const recalled = recallModelMemoryEpisodes(modelPath, { dates: ['2026-10-20'], query: '用户消息 13' });
     expect(recalled.status).toBe('ok');
-    expect(recalled.text).toContain('用户消息 9');
+    expect(recalled.text).toContain('用户消息 13');
 
     const saved = saveModelMemoryConsolidation(modelPath, {
       content: '# 核心记忆\n\n## 稳定偏好\n- 喜欢简洁回答\n',
-      processedThroughCount: 8,
+      processedThroughCount: 12,
     });
-    expect(saved.state.lastConsolidatedCount).toBe(8);
+    expect(saved.state.lastConsolidatedCount).toBe(12);
     expect(saved.coreText).toContain('喜欢简洁回答');
-    expect(saved.pendingThroughCount).toBe(9);
+    expect(saved.pendingThroughCount).toBe(13);
     } finally { Date.now = originalNow; }
   });
 

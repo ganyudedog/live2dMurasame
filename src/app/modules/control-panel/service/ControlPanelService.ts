@@ -496,13 +496,13 @@ export class ControlPanelService {
         if (recent) runInAction(() => {
           this.chatMessages = recent.turns.flatMap((turn) => {
             const id = `episode_${turn.date}_${turn.conversationCount}`;
-            const at = new Date(`${turn.date}T${turn.time}`).getTime();
+            const at = turn.occurredAt ?? Date.parse(`${turn.date}T${turn.time}+08:00`);
             if (turn.requestId?.startsWith('reminder_') || turn.requestId?.startsWith('presence_')) {
               return [createMessage('assistant', turn.assistantText, turn.requestId, at, 'assistant', 'done')];
             }
             return [createMessage('user', turn.userText, id, at, 'text', 'done'),
-              createMessage('assistant', turn.assistantText, id, at + 1, 'assistant', 'done')];
-          });
+              createMessage('assistant', turn.assistantText, id, turn.completedAt ?? at, 'assistant', 'done')];
+          }).sort((left, right) => left.createdAt - right.createdAt);
         });
       }
     } catch (error) {

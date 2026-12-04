@@ -122,6 +122,19 @@ it('无缓存时从 episode 接口恢复最近 10 轮，已有缓存和主动清
   expect(pet).not.toHaveProperty('chatTurns');
 });
 
+it('按发生和完成时间恢复跨午夜交错的两轮消息', async () => {
+  const before = Date.parse('2026-12-01T23:59:00+08:00');
+  const after = before + 120000;
+  window.MemoryAPI = { loadRecentTurns: async () => ({ turns: [
+    { date: '2026-12-01', time: '23:59:00', occurredAt: before, completedAt: after + 5000,
+      conversationCount: 2, userText: '第一条', assistantText: '迟到的回复' },
+    { date: '2026-12-02', time: '00:01:00', occurredAt: after, completedAt: after + 100,
+      conversationCount: 1, userText: '第二条', assistantText: '先完成的回复' },
+  ] }) };
+  const control = await panel();
+  expect(control.chatMessages.map(item => item.text)).toEqual(['第一条', '第二条', '先完成的回复', '迟到的回复']);
+});
+
 it.each(['model', 'clear', 'message', 'dispose'] as const)('较晚返回的 episode 不覆盖新状态：%s', async (operation) => {
   let resolve!: (value: { turns: PetMemoryTurn[] }) => void;
   window.MemoryAPI = { loadRecentTurns: vi.fn(() => new Promise<{ turns: PetMemoryTurn[] }>((done) => { resolve = done; })) };

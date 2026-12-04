@@ -22,6 +22,9 @@ export interface CommandContext {
   source: string;
   conversationId: string;
   senderId?: string;
+  /** Stable task owner resolved by the kernel when the conversation session opens. */
+  principalId?: string;
+  channelKey?: string;
   local: boolean;
   owner: string;
   requestId?: string;

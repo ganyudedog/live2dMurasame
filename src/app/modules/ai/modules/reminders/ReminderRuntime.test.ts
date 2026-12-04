@@ -47,6 +47,18 @@ beforeEach(() => {
 });
 
 describe('ReminderRuntime', () => {
+  it('folds the legacy date into display and speech text and persists only the embedded dates on reload', () => {
+    const base = { channel: { kind: 'desktop' }, id: 'countdown', dueAt: Date.now() + 60000 };
+    storage.set(reminderStorageKey, JSON.stringify([{ ...base, sentence: '还有{days}天', speakText: 'あと{days:2026-12-05}日',
+      target: '2026-12-04', calculation: { name: 'days_until', date: '2026-12-03' } }]));
+    const options = { desktopDeliver: vi.fn() };
+    new ReminderRuntime(options).dispose();
+    expect(stored()).toEqual([{ ...base, sentence: '还有{days:2026-12-04}天', speakText: 'あと{days:2026-12-05}日' }]);
+    const migrated = storage.get(reminderStorageKey);
+    new ReminderRuntime(options).dispose();
+    expect(storage.get(reminderStorageKey)).toBe(migrated);
+  });
+
   it('restores distinct display and speech text for desktop delivery', async () => {
     const desktopDeliver = vi.fn(async () => undefined);
     const first = new ReminderRuntime({ desktopDeliver });
@@ -358,7 +370,7 @@ describe('ReminderRuntime', () => {
     expect(stored()).toHaveLength(1);
     expect(stored()[0].sentence).toBe('一次');
     expect(() => parseReminder({ dueAt, sentence: '该睡了', speak_text: '该睡了' }, null)).toThrow(/不要提交 speak_text/);
-    expect(() => parseReminder({ dueAt, sentence: '该睡了' }, 'all_zh')).toThrow(/speak_text/);
+    expect(parseReminder({ dueAt, schedule: { frequency: 'daily', hour: 22, minute: 0 }, sentence: '该睡了' }, 'all_zh')).toMatchObject({ dueAt, sentence: '该睡了' });
     expect(parseReminder({ dueAt, sentence: '该睡了', speak_text: '该睡了' }, 'all_zh').speak_text).toBe('该睡了');
     expect(() => parseReminder({ dueAt, sentence: '一次', cron: '0 9 * * *' })).toThrow();
     expect(() => parseReminder({ dueAt, sentence: '还有{days}天' })).toThrow(/\{days:YYYY-MM-DD\}/);

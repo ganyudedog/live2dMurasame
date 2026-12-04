@@ -46,12 +46,13 @@ const readStored = (): StoredReminder[] => {
     });
     const folded = pending.map((item) => {
       if (!isRecord(item) || typeof item.sentence !== 'string') return item;
-      const sentence = foldCountdown(item.sentence, item.target);
-      const speakText = typeof item.speakText === 'string' ? foldCountdown(item.speakText, item.target) : item.speakText;
-      if (!('calculation' in item) && !('target' in item) && sentence === item.sentence && speakText === item.speakText) return item;
-      const rest = { ...item, sentence, ...(typeof speakText === 'string' ? { speakText } : {}) };
-
-      return rest;
+      if (!('calculation' in item) && !('target' in item)) return item;
+      const { calculation: _calculation, target, ...record } = item;
+      return {
+        ...record,
+        sentence: foldCountdown(item.sentence, target),
+        ...(typeof item.speakText === 'string' ? { speakText: foldCountdown(item.speakText, target) } : {}),
+      };
     });
     const records = folded.filter((item): item is StoredReminder => isRecord(item)
       && typeof item.id === 'string' && Number.isFinite(item.dueAt) && typeof item.sentence === 'string'

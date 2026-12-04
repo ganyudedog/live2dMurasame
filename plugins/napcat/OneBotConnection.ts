@@ -6,7 +6,7 @@ export class OneBotConnection {
   private retry?: ReturnType<typeof setTimeout>;
   private delay = 1000;
   private stopped = false;
-  private readonly waiters = new Map<string, (ok: boolean, data?: unknown) => void>();
+  private readonly waiters = new Map<string, (ok: boolean, data?: unknown, unknown?: boolean) => void>();
   private url: string;
   private token: string;
   private readonly logger: PluginLogger;
@@ -93,7 +93,7 @@ export class OneBotConnection {
       socket.onclose = socket.onmessage = socket.onopen = null;
       if (socket.readyState < 2) socket.close();
     }
-    for (const resolve of this.waiters.values()) resolve(false);
+    for (const resolve of this.waiters.values()) resolve(false, undefined, true);
     if (this.retry) clearTimeout(this.retry);
     this.retry = undefined;
   }
@@ -112,17 +112,17 @@ export class OneBotConnection {
     action: string,
     params: Record<string, unknown>,
     timeout?: number,
-  ): Promise<{ ok: boolean; data?: unknown }> {
+  ): Promise<{ ok: boolean; data?: unknown; unknown?: boolean }> {
     const socket = this.socket;
     if (!socket || !this.ready) return Promise.resolve({ ok: false });
     const echo = crypto.randomUUID();
     return new Promise((resolve) => {
-      const finish = (ok: boolean, data?: unknown) => {
+      const finish = (ok: boolean, data?: unknown, unknown?: boolean) => {
         if (timer) clearTimeout(timer);
         this.waiters.delete(echo);
-        resolve({ ok, data });
+        resolve({ ok, data, ...(unknown ? { unknown } : {}) });
       };
-      const timer = timeout ? setTimeout(() => finish(false), timeout) : undefined;
+      const timer = timeout ? setTimeout(() => finish(false, undefined, true), timeout) : undefined;
       this.waiters.set(echo, finish);
       try {
         socket.send(JSON.stringify({ action, params, echo }));

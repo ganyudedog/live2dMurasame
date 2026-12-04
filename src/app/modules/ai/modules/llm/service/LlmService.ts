@@ -15,6 +15,7 @@ import type { CommandSession } from '../../../../../../../shared/cli/contracts';
 
 interface Stage2AskOptions {
   readonly images?: readonly string[];
+  receivedAt?: number;
   requestId?: string;
   signal?: AbortSignal;
   trace: TraceScope;
@@ -216,7 +217,8 @@ export class LlmService {
       if (models) options = { ...options, reasoningEffort: resolveChatEffort(models, options.model ?? this.getConfig().model, options.reasoningEffort) };
       const resolved = this.resolveConfig(options);
       assertCurrentModel();
-      const memoryRuntime = await this.memory.resolve(cleanText, options.trace, snapshot);
+      const receivedAt = options.receivedAt ?? Date.now();
+      const memoryRuntime = await this.memory.resolve(cleanText, options.trace, snapshot, receivedAt);
       commandSession = options.cue ? null : await this.openCommands?.().catch((error) => {
         options.trace.record('tool.session.unavailable', { error: String(error) });
         return null;
@@ -296,8 +298,9 @@ export class LlmService {
           temperature: resolved.temperature,
         },
         {
+          onAttempt: data => options.trace.record('llm.generation.attempt', data),
           captureBenchmark: payload => options.trace.captureModelBenchmark(payload),
-          userText: cleanText, images: options.images,
+          userText: cleanText, occurredAt: receivedAt, images: options.images,
           model: resolved.model,
           temperature: resolved.temperature,
           memoryContext: memoryRuntime.contextText,
@@ -368,7 +371,7 @@ export class LlmService {
       assertCurrentModel();
       await commandSession?.reply(requestId, displayText).catch((error) => options.trace.record('tool.reply.persist.failed', { error: String(error) }));
       assertCurrentModel();
-      await this.memory.persistConversation(memoryRuntime, cleanText, displayText, options.trace, { requestId, toolContext });
+      await this.memory.persistConversation(memoryRuntime, cleanText, displayText, options.trace, { requestId, toolContext, at: receivedAt, receivedAt, completedAt: Date.now() });
       assertCurrentModel();
       // 整理在回复已经交付后后台运行，不增加当前 TTS/动作链路的首包延迟。
       if (memoryRuntime) void this.memory.consolidateIfNeeded(memoryRuntime, options.trace, options.signal);

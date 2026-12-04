@@ -1,7 +1,7 @@
 import { makeObservable, observable, runInAction } from 'mobx';
 import type { BootstrapContext } from '@app/core/bootstrapContext';
 import type { BoundaryName } from '../../../../shared/logging/boundaryTrace.js';
-import { createSpanId, isSpanContext, SENSITIVE_KEY, spanAttributes, type SpanContext } from '../../../../shared/logging/spanContext.js';
+import { eventAttributes, createSpanId, isSpanContext, SENSITIVE_KEY, spanAttributes, type SpanContext } from '../../../../shared/logging/spanContext.js';
 import { nowMs } from './compat/time';
 import type {
   ContextRelation,
@@ -78,7 +78,7 @@ export type BoundaryForward = (payload: {
   startedAt: number;
   endedAt: number;
   failed: boolean;
-  events: Array<{ event: string; at: number; attributes?: Record<string, number> }>;
+  events: Array<{ event: string; at: number; attributes?: Record<string, number | string> }>;
   attributes?: Record<string, string | number | boolean>;
 }) => void;
 
@@ -321,8 +321,7 @@ export class LogService {
       endedAt: origin + endedAt,
       failed: trace.status === 'failed',
       events: trace.events.map(({ event, timestamp, data }) => ({ event, at: origin + Math.min(timestamp, endedAt),
-        ...(event === 'conversation.images' && typeof data?.imageCount === 'number' && typeof data.imageBytes === 'number'
-          ? { attributes: { imageCount: data.imageCount, imageBytes: data.imageBytes } } : {}),
+        attributes: eventAttributes(event, data),
       })),
       ...(trace.modelBenchmark ? { modelBenchmark: trace.modelBenchmark } : {}),
       ...boundaryAttributes(trace),

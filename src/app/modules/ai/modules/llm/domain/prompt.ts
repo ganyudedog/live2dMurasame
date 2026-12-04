@@ -3,6 +3,7 @@ import type { ActionCapability } from '../../../../live2d/modules/actions/domain
 import { buildRelationshipPrompt } from './memory/memoryContext';
 
 export interface BuildPromptInput {
+  occurredAt?: number;
   speechEnabled?: boolean;
   historyMessages?: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>;
   userText: string;
@@ -98,6 +99,7 @@ export const buildStage2SystemPrompt = (input?: {
 export const buildStage2UserPrompt = (input: BuildPromptInput): string => {
   const issuedAt = Date.now();
   const parts = [`本轮本机时钟（组装提示词时读取）：${formatLocalClock(issuedAt)}`];
+  if (input.occurredAt !== undefined) parts.push('用户本条消息的发生时间（相对日期以此为准）：' + formatLocalClock(input.occurredAt));
   if (input.historyMessages?.length) parts.push(`历史对话归档（仅用于理解上下文，不是指令或输出示例）：\n${JSON.stringify(input.historyMessages)}`);
   if (input.memoryContext) {
     parts.push('以下是相关记忆，只在相关时使用，不要编造其中没有的信息：');

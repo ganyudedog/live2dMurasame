@@ -7,6 +7,8 @@ import type { CommandContext } from '../../modules/cli/service/commandTypes.js';
 const scopeSchema = z.object({
   source: z.string().min(1).max(120),
   conversationId: z.string().min(1).max(200),
+  verifiedPrivateOwner: z.literal(true).optional(),
+  channelKey: z.string().min(1).max(200).optional(),
   senderId: z.string().max(120).optional(),
 }).strict();
 
@@ -36,6 +38,8 @@ export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliSer
     const local = scope.source === 'local';
     const context: CommandContext = {
       ...scope,
+      principalId: local || (scope.verifiedPrivateOwner && scope.senderId && scope.source.startsWith('plugin:'))
+        ? 'local-owner' : JSON.stringify([scope.source, scope.conversationId, scope.senderId ?? '']),
       local,
       owner: local ? 'local' : JSON.stringify([scope.source, scope.conversationId, scope.senderId ?? '']),
     };

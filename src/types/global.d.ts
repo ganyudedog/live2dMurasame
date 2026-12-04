@@ -390,6 +390,10 @@ declare global {
   }
 
   interface PetMemoryTurn {
+    occurredAt?: number;
+    receivedAt?: number;
+    completedAt?: number;
+    origin?: PetMemoryArchive;
     toolContext?: string;
     requestId?: string;
     date: string;
@@ -402,17 +406,17 @@ declare global {
   }
 
   interface PetMemoryAPI {
-    loadRecentTurns?: (payload: { modelPath: string; archive?: PetMemoryArchive }) => Promise<{ turns: PetMemoryTurn[] }>;
+    loadRecentTurns?: (payload: { modelPath: string; archive?: PetMemoryArchive; includePersonal?: boolean }) => Promise<{ turns: PetMemoryTurn[] }>;
 
     get?: (payload?: { modelPath?: string }) => Promise<PetModelMemoryState | undefined>;
-    recallEpisodes?: (payload: { modelPath?: string; archive?: PetMemoryArchive; dates: string[]; query?: string; speaker?: 'user' | 'assistant' | 'both'; approximate?: boolean; maxChars?: number }) => Promise<{
+    recallEpisodes?: (payload: { includePersonal?: boolean; modelPath?: string; archive?: PetMemoryArchive; dates: string[]; query?: string; speaker?: 'user' | 'assistant' | 'both'; approximate?: boolean; maxChars?: number }) => Promise<{
       status: 'ok' | 'no-match' | 'expired' | 'empty';
       dates: string[];
       approximate?: boolean;
-      matches?: Array<{ date: string; time: string; conversationCount: number; userText: string; assistantText: string; toolContext?: string; score: number; ageBand: number | null }>;
+      matches?: Array<PetMemoryTurn & { score: number; ageBand: number | null }>;
       text: string;
     } | undefined>;
-    appendConversation?: (payload: { modelPath?: string; archive?: PetMemoryArchive; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number }) => Promise<PetModelMemoryState | undefined>;
+    appendConversation?: (payload: { modelPath?: string; archive?: PetMemoryArchive; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) => Promise<PetModelMemoryState | undefined>;
     updateCore?: (payload: { modelPath?: string; content: string }) => Promise<PetModelMemoryState | undefined>;
     replaceActionCatalogChat?: (payload: { modelPath?: string; content: string }) => Promise<PetModelMemoryState | undefined>;
     consolidate?: (payload: { modelPath?: string; content: string; processedThroughCount: number; relationshipEvents?: Array<{ kind: string; experienceId?: string; summary?: string; title?: string; text?: string; quote?: string; basis?: string }> }) => Promise<PetModelMemoryState | undefined>;

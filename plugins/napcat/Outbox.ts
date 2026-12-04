@@ -8,6 +8,9 @@ export interface Delivery {
   message: Segment[];
   parent?: ConversationResponse['trace'];
   reminder?: boolean;
+  report?: boolean;
+  submitting?: boolean;
+  unknown?: boolean;
   accepted?: boolean;
 }
 
@@ -39,6 +42,15 @@ export class Outbox {
   async restore() {
     const saved = await this.storage.get<Delivery[]>('onebot.outbox', []);
     this.records = new Map((saved ?? []).map((record) => [record.id, record]));
+  }
+  async deliverReport(record: Delivery): Promise<{ accepted: true; receiptId?: string } | 'pending' | 'unknown'> {
+    const receipt = await this.storage.get<string | boolean>(seenKey(record.id), false);
+    if (receipt) return { accepted: true, ...(typeof receipt === 'string' ? { receiptId: receipt } : {}) };
+    const existing = this.records.get(record.id);
+    if (existing?.unknown || (existing?.submitting && !this.sending.has(record.id))) return 'unknown';
+    if (!existing) await this.enqueue({ ...record, report: true });
+    else this.send(record.id);
+    return 'pending';
   }
   async hasReply(id: string) {
     return this.records.has(id) || (await this.storage.get(seenKey(id), false));
@@ -86,19 +98,31 @@ export class Outbox {
     this.sending.set(id, delivery);
   }
   private async deliver(record: Delivery) {
+    if (record.report && (record.unknown || record.submitting)) return;
     if (!record.accepted) {
+      if (record.report) await this.write(records => records.set(record.id, { ...record, submitting: true }));
       const { action, params } = sendAction(record.conversationId, record.message);
       const finish = this.logger.beginDelivery?.(action, record.parent);
-      const receipt = await this.connection.request(action, params);
+      const receipt = await this.connection.request(action, params, record.report ? 15000 : undefined);
       finish?.(receipt.ok);
-      if (!receipt.ok) return;
+      if (!receipt.ok) {
+        if (record.report) {
+          await this.write(records => records.set(record.id, { ...record, submitting: false, unknown: receipt.unknown }));
+          if (!receipt.unknown) this.attempted.delete(record.id);
+        }
+        return;
+      }
+      if (record.report) {
+        const data = receipt.data as { message_id?: string | number } | undefined;
+        await this.storage.set(seenKey(record.id), data?.message_id !== undefined ? String(data.message_id) : true);
+      }
       if (record.reminder)
         await this.write((records) => records.set(record.id, { ...record, accepted: true }));
     }
     if (record.reminder) {
       if (this.closed) return;
       this.confirm(record.id);
-    } else {
+    } else if (!record.report) {
       await this.storage.set(seenKey(record.id), true);
     }
     await this.write((records) => records.delete(record.id));

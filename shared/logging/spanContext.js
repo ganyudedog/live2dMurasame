@@ -7,6 +7,16 @@ export const isTraceId = (value) => typeof value === 'string' && TRACE_ID.test(v
 export const isSpanId = (value) => typeof value === 'string' && SPAN_ID.test(value);
 export const isSpanContext = (value) => Boolean(value) && typeof value === 'object' && isTraceId(value.traceId) && isSpanId(value.spanId);
 
+export const eventAttributes = (event, data) => {
+  if (!data || typeof data !== 'object') return undefined;
+  if (event === 'conversation.images' && Number.isFinite(data.imageCount) && Number.isFinite(data.imageBytes))
+    return { imageCount: data.imageCount, imageBytes: data.imageBytes };
+  if (event === 'llm.generation.attempt' && Number.isInteger(data.attempt) && Number.isFinite(data.durationMs)
+      && Number.isFinite(data.responseLength) && ['completed', 'transport', 'invalid-reply', 'empty', 'cancelled', 'timeout', 'truncated'].includes(data.reason))
+    return { attempt: data.attempt, durationMs: data.durationMs, responseLength: data.responseLength, reason: data.reason };
+  return undefined;
+};
+
 export const createSpanId = () => {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);

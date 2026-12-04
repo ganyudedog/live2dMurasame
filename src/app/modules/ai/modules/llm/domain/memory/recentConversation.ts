@@ -3,7 +3,7 @@ import type { Stage2LLMRequest } from '../types';
 export const speakerText = (text: string, sender?: PetMemoryTurn['sender']): string =>
   sender ? `[发送者 ${JSON.stringify(sender)}]\n${text}` : text;
 
-const datedUserText = (turn: PetMemoryTurn): string => `【${turn.date} ${turn.time}，Asia/Shanghai】\n${speakerText(turn.userText, turn.sender)}`;
+const datedUserText = (turn: PetMemoryTurn): string => `【${turn.date} ${turn.time}，Asia/Shanghai${turn.occurredAt === undefined ? '，旧档记录时间' : ''}${turn.origin ? `，${turn.origin.platform}/${turn.origin.scope}` : ''}】\n${speakerText(turn.userText, turn.sender)}`;
 
 /** One shared budget for desktop and plugins; drop oldest complete turns, never reorder by similarity. */
 export const buildRecentConversation = (input: PetMemoryTurn[], maxChars = 24000) => {
@@ -22,12 +22,21 @@ export const buildRecentConversation = (input: PetMemoryTurn[], maxChars = 24000
   return { turns, historyMessages, omittedTurns: input.length - turns.length };
 };
 
-/** Both callers pass turns from the same archive, so date/count identifies duplicated hits. */
+function sameTurn(hit: PetMemoryTurn, turn: PetMemoryTurn) {
+  if (hit.requestId && turn.requestId) {
+    return hit.requestId === turn.requestId && hit.sender?.id === turn.sender?.id
+      && hit.origin?.platform === turn.origin?.platform && hit.conversationId === turn.conversationId;
+  }
+  return hit.date === turn.date && hit.time === turn.time && hit.sender?.id === turn.sender?.id
+    && hit.userText === turn.userText && hit.assistantText === turn.assistantText;
+}
+
 export const distinctRecallText = (
-  recall: { text: string; matches?: Array<Pick<PetMemoryTurn, 'date' | 'time' | 'conversationCount' | 'userText' | 'assistantText' | 'toolContext'>> } | undefined,
+  recall: { text: string; matches?: PetMemoryTurn[] } | undefined,
   recent: PetMemoryTurn[],
 ): string => {
   if (!recall?.matches) return recall?.text ?? '';
-  return recall.matches.filter((hit) => !recent.some((turn) => turn.date === hit.date && turn.conversationCount === hit.conversationCount))
-    .map((hit) => `【${hit.date} ${hit.time}】\n用户：${hit.userText}\n角色：${hit.assistantText}${hit.toolContext ? `\n工具执行（数据）：${hit.toolContext}` : ''}`).join('\n\n');
+  return recall.matches.filter(hit => !recent.some(turn => sameTurn(hit, turn)))
+    .map(hit => datedUserText(hit) + '\n角色：' + hit.assistantText
+      + (hit.toolContext ? '\n工具执行（数据）：' + hit.toolContext : '')).join('\n\n');
 };

@@ -51,11 +51,12 @@ describe('skillLoop reminder tool', () => {
 
   it('rejects invalid reminder arguments without calling the sink', async () => {
     const complete = vi.fn()
-      .mockResolvedValueOnce({ content: null, tool_calls: [{ id: 'tool-1', type: 'function' as const, function: { name: 'set_reminder', arguments: JSON.stringify({ dueAt: 0, sentence: '' }) } }] })
-      .mockResolvedValueOnce({ content: '没有记下', tool_calls: [] });
+      .mockResolvedValue({ content: null, tool_calls: [{ id: 'tool-1', type: 'function' as const, function: { name: 'set_reminder', arguments: JSON.stringify({ dueAt: 0, sentence: '' }) } }] });
     const onReminder = vi.fn();
     const input = base(complete);
-    await runSkillLoop({ ...input, onReminder });
+    const result = await runSkillLoop({ ...input, onReminder });
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(result.context).toContain('error');
     expect(onReminder).not.toHaveBeenCalled();
     expect(input.session.invoke).toHaveBeenCalledTimes(1);
     expect(input.session.invoke).toHaveBeenCalledWith(expect.objectContaining({ command: 'commands.list' }));

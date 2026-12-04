@@ -176,10 +176,13 @@ interface EpisodeInput {
   sender?: unknown;
   conversationId?: unknown;
   at?: unknown;
+  receivedAt?: unknown;
+  completedAt?: unknown;
+  origin?: unknown;
   conversationCount?: number;
 }
 
-const toEpisodeBlock = ({ userText, assistantText, sender, conversationId, toolContext, requestId, at = Date.now(), conversationCount = 0 }: EpisodeInput) => {
+const toEpisodeBlock = ({ userText, assistantText, sender, conversationId, toolContext, requestId, origin, receivedAt, completedAt, at = Date.now(), conversationCount = 0 }: EpisodeInput) => {
   const date = safeDate(at);
   const time = new Date(at as number).toLocaleTimeString('zh-CN', {
     timeZone: APP_TIME_ZONE, hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -187,7 +190,7 @@ const toEpisodeBlock = ({ userText, assistantText, sender, conversationId, toolC
   const senderRecord = isRecord(sender) ? sender : undefined;
   const metadata = JSON.stringify({
     sender: typeof senderRecord?.id === 'string' ? { id: senderRecord.id } : undefined,
-    conversationId,
+    conversationId, occurredAt: at, receivedAt, completedAt, origin: archiveOf(origin) ?? undefined,
     requestId: typeof requestId === 'string' ? requestId : undefined,
   }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
   const quote = (text: unknown): string => String(text ?? '').trim().split(/\r?\n/).map((line) => `> ${line}`).join('\n');
@@ -261,7 +264,10 @@ const migrateLegacyMemory = (modelPath: string, paths: MemoryPaths): MemoryState
   recentMessages.forEach((message) => {
     const record = asObject(message);
     if (!record.text) return;
-    const date = safeDate(record.ts || Date.now());
+    const stamp = typeof record.ts === 'string' && /^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/.test(record.ts)
+      ? Date.parse(record.ts) : record.ts;
+    const date = finiteNumber(stamp) && stamp > 0 ? safeDate(stamp) : 'undated';
+    record.ts = stamp;
     const list = grouped.get(date) ?? [];
     list.push(record);
     grouped.set(date, list);
@@ -271,10 +277,11 @@ const migrateLegacyMemory = (modelPath: string, paths: MemoryPaths): MemoryState
     let body = readText(episodePath, `# 对话片段 ${date}\n`);
     for (const message of messages) {
       const speaker = message.role === 'assistant' ? '角色' : '用户';
-      const stamp = message.ts || Date.now();
-      body += `\n### ${new Date(stamp as number).toLocaleTimeString('zh-CN', { hour12: false })} · ${speaker}\n\n${String(message.text)}\n`;
+      const stamp = finiteNumber(message.ts) && message.ts > 0 ? new Date(message.ts).toLocaleTimeString('zh-CN', { timeZone: APP_TIME_ZONE, hour12: false }) : '时间未知';
+      body += `\n### ${stamp} · ${speaker}\n\n${String(message.text)}\n`;
     }
     atomicWrite(episodePath, body);
+    evictEpisodeView(episodePath);
   }
   const meta = asObject(legacy.meta);
   const migratedState: MemoryState = {
@@ -290,6 +297,10 @@ const migrateLegacyMemory = (modelPath: string, paths: MemoryPaths): MemoryState
 };
 
 interface EpisodeBlock {
+  occurredAt?: number;
+  receivedAt?: number;
+  completedAt?: number;
+  origin?: MemoryArchive;
   toolContext?: string;
   requestId?: string;
   date: string;
@@ -306,10 +317,8 @@ const unquoteEpisodeText = (value: unknown): string => String(value ?? '')
   .split(/\r?\n/).map((line) => line.replace(/^> ?/, '')).join('\n').trim();
 
 const parseEpisodeBlocks = (content: unknown, date: string): EpisodeBlock[] => {
-  const markedBlocks = String(content ?? '').split(/(?=^<!-- conversation-count:\d+ -->$)/gm).filter((block) => /^<!-- conversation-count:\d+ -->$/m.test(block));
-  const rawBlocks = markedBlocks.length
-    ? markedBlocks
-    : String(content ?? '').split(/(?=^###\s+.+?\s+·\s+(?:用户|角色)\s*$)/m).filter((block) => /^###\s+.+?\s+·\s+(?:用户|角色)\s*$/m.test(block));
+  const rawBlocks = String(content ?? '').split(/(?=^<!-- conversation-count:\d+ -->\r?$|^### [^\r\n]+? · (?:用户|角色)\r?$)/m)
+    .filter(block => /^(?:<!-- conversation-count:\d+ -->|### [^\r\n]+? · (?:用户|角色))\r?$/m.test(block));
   return rawBlocks.map((block) => {
     let metadata: JsonRecord = {};
     try {
@@ -327,12 +336,16 @@ const parseEpisodeBlocks = (content: unknown, date: string): EpisodeBlock[] => {
     return {
       date,
       time,
+      occurredAt: finiteNumber(metadata.occurredAt) ? metadata.occurredAt : undefined,
+      receivedAt: finiteNumber(metadata.receivedAt) ? metadata.receivedAt : undefined,
+      completedAt: finiteNumber(metadata.completedAt) ? metadata.completedAt : undefined,
+      origin: isRecord(metadata.origin) ? archiveOf(metadata.origin) ?? undefined : undefined,
       conversationCount: Number.isInteger(count) ? count : 0,
       userText,
       assistantText,
       toolContext: toolMatch ? unquoteEpisodeText(toolMatch[1]) : undefined,
       requestId: typeof metadata.requestId === 'string' ? metadata.requestId : undefined,
-      sender: isRecord(metadata.sender) && typeof metadata.sender.id === 'string' ? { id: metadata.sender.id } : undefined,
+      sender: isRecord(metadata.sender) && typeof metadata.sender.id === 'string' ? { id: metadata.sender.id, ...(typeof metadata.sender.displayName === 'string' ? { displayName: metadata.sender.displayName } : {}) } : undefined,
       conversationId: metadata.conversationId,
       rawText: block.trim(),
     };
@@ -376,28 +389,30 @@ const bm25Scores = (query: unknown, documents: readonly string[]): number[] => {
 };
 
 const pendingEpisodes = (paths: { episodesDir: string }, state: MemoryState) => {
-  const pending: Array<{ count: number; date: string; text: string }> = [];
+  const pending: Array<{ count: number; date: string; at: number; text: string }> = [];
   for (const date of listEpisodeDates(paths)) {
-    const content = readText(path.join(paths.episodesDir, `${date}.md`));
-    parseEpisodeBlocks(content, date).forEach((block) => {
+    for (const block of parseEpisodeBlocks(readText(path.join(paths.episodesDir, date + '.md')), date)) {
       if (block.conversationCount > (state.lastConsolidatedCount ?? 0)) {
-        pending.push({ count: block.conversationCount, date, text: block.rawText });
+        pending.push({ count: block.conversationCount, date, at: eventTime(block), text: block.rawText });
       }
-    });
+    }
   }
+  // Advance the saved cursor over contiguous writes, then present that batch in event order.
   pending.sort((a, b) => a.count - b.count);
-  let text = '';
+  const batch: Array<{ at: number; date: string; text: string }> = [];
+  let used = 0;
   let throughCount = state.lastConsolidatedCount ?? 0;
-  let sinceDate = '';
   for (const item of pending.slice(0, MAX_PENDING_CONVERSATIONS)) {
-    const header = `${text ? '\n\n' : ''}【${item.date}，Asia/Shanghai】\n`;
-    const available = MAX_PENDING_TEXT_CHARS - text.length - header.length;
+    const header = '【' + item.date + '，Asia/Shanghai】\n';
+    const available = MAX_PENDING_TEXT_CHARS - used - header.length - (batch.length ? 2 : 0);
     if (available <= 0) break;
-    text += header + item.text.slice(0, available);
+    const text = header + item.text.slice(0, available);
+    used += text.length + (batch.length ? 2 : 0);
+    batch.push({ at: item.at, date: item.date, text });
     throughCount = item.count;
-    sinceDate ||= item.date;
   }
-  return { text, throughCount, sinceDate };
+  batch.sort((a, b) => a.at - b.at);
+  return { text: batch.map(item => item.text).join('\n\n'), throughCount, sinceDate: batch[0]?.date ?? '' };
 };
 
 const desktopPaths = (paths: MemoryPaths | ArchivePaths): MemoryPaths => {
@@ -496,22 +511,85 @@ const readModelMemorySnapshot = (modelPath: string, archive?: unknown) => {
 export const loadModelMemoryDocuments = (modelPath: string, archive?: unknown) =>
   withMemoryLock(modelPath, () => readModelMemorySnapshot(modelPath, archive));
 
-// Recent context is chronological, independent of relevance and consolidation cursors.
+// A day view is shared across callers but keyed by its actual archive file. Visibility is
+// resolved before selecting files. Old dates are only retained while actively recalled.
+interface EpisodeView {
+  blocks: EpisodeBlock[];
+  timer?: ReturnType<typeof setTimeout>;
+}
+const episodeViews = new Map<string, EpisodeView>();
+let viewDay = '';
+const evictEpisodeView = (file: string) => {
+  clearTimeout(episodeViews.get(file)?.timer);
+  episodeViews.delete(file);
+};
+const readEpisodeView = (dir: string, date: string, today: string): EpisodeBlock[] => {
+  if (viewDay !== today) {
+    for (const file of episodeViews.keys()) evictEpisodeView(file);
+    viewDay = today;
+  }
+  const file = path.join(dir, `${date}.md`);
+  let view = episodeViews.get(file);
+  if (!view) {
+    view = { blocks: parseEpisodeBlocks(readText(file), date) };
+    episodeViews.set(file, view);
+  }
+  if (date !== today) {
+    clearTimeout(view.timer);
+    view.timer = setTimeout(() => evictEpisodeView(file), 15 * 60_000);
+    view.timer.unref();
+  }
+  return view.blocks;
+};
+const eventTime = (block: EpisodeBlock) => block.occurredAt
+  ?? (Date.parse(`${block.date}T${block.time.slice(0, 8)}+08:00`) || 0);
+const visibleArchives = (source: JsonRecord) => {
+  const current = archiveOf(source.archive);
+  return current?.scope === 'private' && source.includePersonal === true ? [current, null] : [current];
+};
+
+const messageKey = (block: EpisodeBlock, archive: MemoryArchive | null) => {
+  if (!block.requestId) return undefined;
+  let room = block.conversationId;
+  // Earlier personal copies kept the source and room as a JSON tuple.
+  if (!archive && typeof room === 'string' && room.startsWith('[')) {
+    try {
+      const tuple: unknown = JSON.parse(room);
+      if (Array.isArray(tuple) && tuple.length === 2) {
+        room = tuple[1];
+      }
+    } catch { /* Old unstructured room ID. */ }
+  }
+  return JSON.stringify([room, block.requestId, block.sender?.id]);
+};
+
 export const loadRecentModelMemoryTurns = (modelPath: string, query: unknown = {}) => {
   const source = asObject(query);
-  const paths = ensureEpisodeArchive(modelPath, source.archive);
-  const state = readState(paths.statePath);
-  if (pruneExpiredEpisodes(paths, Date.now(), state) > 0) writeJson(paths.statePath, state);
+  const today = safeDate(Date.now());
   const count = finiteNumber(source.limit) ? Math.max(1, Math.min(10, Math.floor(source.limit))) : 10;
-  const turns: Array<Omit<EpisodeBlock, 'rawText'>> = [];
-  for (const date of listEpisodeDates(paths).reverse()) {
-    const blocks = parseEpisodeBlocks(readText(path.join(paths.episodesDir, `${date}.md`)), date);
-    for (const { ...block } of blocks.reverse()) {
-      if (block.userText && block.assistantText) turns.push(block);
-      if (turns.length === count) return { turns: turns.reverse() };
+  const seen = new Set<string>();
+  const turns: EpisodeBlock[] = [];
+  for (const archive of visibleArchives(source)) {
+    const paths = ensureEpisodeArchive(modelPath, archive);
+    const state = readState(paths.statePath);
+    if (pruneExpiredEpisodes(paths, Date.now(), state) > 0) writeJson(paths.statePath, state);
+    let added = 0;
+    for (const date of listEpisodeDates(paths).reverse()) {
+      for (const block of readEpisodeView(paths.episodesDir, date, today)) {
+        if (!block.userText || !block.assistantText) continue;
+        const key = messageKey(block, archive);
+        if (key) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        turns.push({ ...block, origin: block.origin ?? archive ?? undefined });
+        added++;
+      }
+      if (added >= count) break;
     }
   }
-  return { turns: turns.reverse() };
+  turns.sort((a, b) => eventTime(a) - eventTime(b) || a.conversationCount - b.conversationCount);
+  return { turns: turns.slice(-count).map(({ rawText: _raw, ...turn }) => turn) };
 };
 
 export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}) => {
@@ -522,20 +600,30 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
   const speaker = source.speaker === undefined ? 'both' : source.speaker;
   const approximate = source.approximate === undefined ? false : source.approximate;
   const maxChars = source.maxChars === undefined ? MAX_EPISODE_RECALL_CHARS : Number(source.maxChars);
-  const paths = ensureEpisodeArchive(modelPath, archive);
-  const state = archive == null ? migrateLegacyMemory(modelPath, desktopPaths(paths)) : readState(paths.statePath);
-  const deletedCount = pruneExpiredEpisodes(paths, Date.now(), state);
-  if (deletedCount > 0) writeJson(paths.statePath, state);
-  const availableDates = new Set(listEpisodeDates(paths));
+  const sources = visibleArchives(source).map(identity => {
+    const paths = ensureEpisodeArchive(modelPath, identity);
+    const state = identity == null ? migrateLegacyMemory(modelPath, desktopPaths(paths)) : readState(paths.statePath);
+    if (pruneExpiredEpisodes(paths, Date.now(), state) > 0) writeJson(paths.statePath, state);
+    return { identity, paths, dates: new Set(listEpisodeDates(paths)) };
+  });
+  const availableDates = new Set(sources.flatMap(item => [...item.dates]));
   const candidates = archive != null && Array.isArray(dates) && !dates.length ? [...availableDates] : dates;
   const requestedDates = [...new Set(Array.isArray(candidates) ? candidates : [])]
     .filter((date): date is string => typeof date === 'string' && EPISODE_DATE.test(date) && availableDates.has(date));
   const expired = Array.isArray(dates) && dates.length > 0 && requestedDates.length === 0;
   if (!requestedDates.length) return { status: expired ? 'expired' : 'empty', dates: [], approximate, matches: [], text: '' };
 
-  const blocks = requestedDates.flatMap((date) => parseEpisodeBlocks(
-    readText(path.join(paths.episodesDir, `${date}.md`)), date,
-  )).map((block) => ({
+  const today = safeDate(Date.now());
+  const seen = new Set<string>();
+  const blocks = sources.flatMap(({ identity, paths, dates: available }) => requestedDates
+    .filter(date => available.has(date))
+    .flatMap(date => readEpisodeView(paths.episodesDir, date, today))
+    .filter(block => {
+      const key = messageKey(block, identity);
+      if (key && seen.has(key)) return false;
+      if (key) seen.add(key);
+      return true;
+    }).map(block => ({ ...block, origin: block.origin ?? identity ?? undefined }))).map((block) => ({
     ...block,
     searchText: speaker === 'user' ? block.userText : speaker === 'assistant' ? block.assistantText : `${block.userText}\n${block.assistantText}\n${block.toolContext ?? ''}`,
   })).filter((block) => block.searchText);
@@ -547,7 +635,7 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
     ageBand: deriveEpisodeAgeBand(block.date),
   })).filter((block) => !queryHasTerms || block.score > 0);
   scored.sort((left, right) => right.score - left.score
-    || right.date.localeCompare(left.date)
+    || eventTime(right) - eventTime(left)
     || right.conversationCount - left.conversationCount);
   const selected: Array<{
     date: string;
@@ -566,6 +654,8 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
     const item = {
       date: block.date,
       time: block.time,
+      requestId: block.requestId, sender: block.sender, origin: block.origin, occurredAt: block.occurredAt,
+      conversationId: block.conversationId,
       conversationCount: block.conversationCount,
       userText: block.userText,
       assistantText: block.assistantText,
@@ -615,13 +705,15 @@ export const appendModelMemoryConversation = (modelPath: string, conversation: u
     return readModelMemorySnapshot(modelPath, source.archive);
   }
   state.conversationCount += 1;
-  state.lastConversationAt = finiteNumber(source.at) ? Math.floor(source.at) : Date.now();
+  const at = finiteNumber(source.at) ? Math.floor(source.at) : Date.now();
+  state.lastConversationAt = Math.max(state.lastConversationAt, at);
   const toolContext = episodeToolContext(source.toolContext);
-  const { date, block } = toEpisodeBlock({ ...source, toolContext, conversationCount: state.conversationCount });
+  const { date, block } = toEpisodeBlock({ ...source, at, origin: source.origin ?? source.archive, toolContext, conversationCount: state.conversationCount });
   const episodePath = path.join(paths.episodesDir, `${date}.md`);
   const content = readText(episodePath, `# 对话片段 ${date}\n`);
   if (Buffer.byteLength(content + block, 'utf8') > MAX_EPISODE_BYTES) throw new Error('当天记忆归档超过 512 KB，已停止追加');
   atomicWrite(episodePath, `${content}${block}`);
+  evictEpisodeView(episodePath);
   // Conversation archives and personal memory have independent state.
   if (source.archive == null) {
     const desktop = desktopPaths(paths);

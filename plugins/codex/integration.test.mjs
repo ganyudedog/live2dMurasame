@@ -125,11 +125,11 @@ describe('scanned Codex plugin', () => {
       } else expect(typeof user).toBe('string');
       expect(fake.input).toEqual([{ type: 'text', text: 'inspect' }, ...(withImage ? [{ type: 'image', url: png }] : [])]);
       expect(fake.turns - before).toBe(1);
-      expect(archive).toHaveBeenCalledWith(expect.objectContaining({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('integration-result') }));
+      expect(archive).toHaveBeenCalledWith(expect.objectContaining({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('running') }));
       expect(journal.turns[0].operations[0].args).toBe(JSON.stringify({ cwd, task: 'inspect' }));
       const turns = loadRecentModelMemoryTurns(cwd, { archive: request.memoryArchive }).turns;
       expect(turns).toHaveLength(1);
-      expect(turns[0]).toMatchObject({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('integration-result') });
+      expect(turns[0]).toMatchObject({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('running') });
       const saved = JSON.stringify([spans, turns, journal]);
       expect(saved).not.toContain('base64');
       expect(saved).not.toContain(png.split(',')[1]);
@@ -189,7 +189,8 @@ describe('scanned Codex plugin', () => {
       const result = await runSkillLoop({ config: {}, text: 'inspect', requestId: 'turn', session, log,
         parent: { traceId: turn.traceId, spanId: turn.spanId }, complete });
       turn.end();
-      expect(result.context).toContain('integration-result');
+      expect(result.context).toContain('running');
+      await vi.waitFor(() => expect(spans.some(s => s.name === 'executor.attempt')).toBe(true));
       const traces = log.readBoundary('cli.invoke');
       expect(traces.map(trace => trace.status)).toEqual(['completed']);
       expect(lineage).toContainEqual(expect.objectContaining({ traceId: traces[0].traceId, event: 'cli.execute', boundary: 'cli.invoke' }));
@@ -200,7 +201,7 @@ describe('scanned Codex plugin', () => {
       expect(byName['codex.task'].parentSpanId).toBe(byName['plugin.command'].spanId);
       expect(byName['executor.attempt'].parentSpanId).toBe(byName['codex.task'].spanId);
       expect(new Set(spans.map(span => span.spanId)).size).toBe(spans.length);
-      expect(await cli.invoke(invocation, ctx)).toMatchObject({ completed: true, final: 'integration-result' });
+      expect(await cli.invoke(invocation, ctx)).toMatchObject({ completed: false, status: 'running' });
       expect(fake.turns - before).toBe(1);
     } finally { release(); rmSync(cwd, { recursive: true, force: true }); }
   });
@@ -221,14 +222,17 @@ describe('scanned Codex plugin', () => {
         command: 'codex.task', args: { cwd, task: 'inspect' }, issuedAt: Date.now(), invocationId: 'run',
         requestId: 'turn-1', traceId: firstTrace, spanId: 'b'.repeat(16), boundary: 'cli.invoke',
       }, ctx);
+      await vi.waitFor(() => expect(new PluginStorageService({ directory: cwd }).get('kernel.results', 'reports')?.[0].status).toBe('needs_approval'));
+      const approval = await cli.invoke({ command: 'codex.task', args: { action: 'status', taskId: pending.id }, issuedAt: Date.now(), invocationId: 'query' }, ctx);
       const child = fake.children.at(-1);
       const next = cli.invoke({
-        command: 'codex.task', args: { cwd, action: 'answer', decision: 'decline', approvalId: pending.approvalId },
+        command: 'codex.task', args: { cwd, action: 'answer', decision: 'decline', approvalId: approval.approvalId },
         issuedAt: Date.now(), invocationId: 'answer', requestId: 'turn-2', traceId: 'c'.repeat(32), spanId: 'd'.repeat(16), boundary: 'cli.invoke',
       }, ctx);
       await vi.waitFor(() => expect(fake.decided).toBe(1));
       child.complete();
       await next;
+      await vi.waitFor(() => expect(spans.some(s => s.name === 'executor.attempt')).toBe(true));
       const attempt = spans.find((span) => span.name === 'executor.attempt');
       const continued = spans.find((span) => span.name === 'approval.continue');
       expect(attempt.traceId).toBe(firstTrace);

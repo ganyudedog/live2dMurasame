@@ -3,6 +3,8 @@ export interface CommandScope {
   source: string;
   conversationId: string;
   senderId?: string;
+  verifiedPrivateOwner?: boolean;
+  channelKey?: string;
 }
 export interface CommandRequest {
   invocationId: string;

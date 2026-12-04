@@ -20,6 +20,10 @@ export class AiHost implements AiHostApi {
     this.readRelationship = readRelationship;
   }
 
+  deliverReport(...args: Parameters<ConversationScheduler['deliverReport']>) {
+    return this.conversations.deliverReport(...args);
+  }
+
   openChannel(options: ConversationChannelOptions): ConversationChannel {
     return this.conversations.openChannel(options);
   }

@@ -26,7 +26,7 @@ describe('plugin conversation persona injection', () => {
     await execute({ source: 'plugin:another-platform', conversationId: 'private', interaction: { mode: 'queue' } },
       { text: '开发任务', sender: { id: 'user' }, memoryArchive: { platform: 'other', scope: 'private', id: 'user' } },
       { requestId: 'request-remote', channelId: 'channel', conversationId: 'private', signal: new AbortController().signal, emit: vi.fn() });
-    expect(open).toHaveBeenCalledWith({ source: 'plugin:another-platform', conversationId: 'private', senderId: 'user' });
+    expect(open).toHaveBeenCalledWith({ channelKey: 'private', source: 'plugin:another-platform', conversationId: 'private', senderId: 'user' });
     expect(beginTrace).toHaveBeenCalledWith('plugin.conversation', expect.anything(), 'plugin.conversation');
     expect(runSkillLoop).toHaveBeenCalledWith(expect.objectContaining({
       requestId: 'request-remote',
@@ -87,7 +87,7 @@ describe('plugin conversation persona injection', () => {
     appendConversation.mockClear();
     await execute(options, { ...request, personalMemory: { userText: '本人原文' } }, context);
     expect(appendConversation).toHaveBeenCalledTimes(withArchive ? 2 : 1);
-    expect(appendConversation).toHaveBeenLastCalledWith({ modelPath: '/character', userText: '本人原文', assistantText: '你好', at: expect.any(Number), requestId: 'r', toolContext: '', sender: undefined, conversationId: JSON.stringify(['example', 'room']) });
+    expect(appendConversation).toHaveBeenLastCalledWith({ modelPath: '/character', userText: '本人原文', assistantText: '你好', at: expect.any(Number), receivedAt: expect.any(Number), completedAt: expect.any(Number), origin: request.memoryArchive, requestId: 'r', toolContext: '', sender: undefined, conversationId: JSON.stringify(['example', 'room']) });
     expect(get).not.toHaveBeenCalled();
     expect(requestStructuredLLM).toHaveBeenCalledWith(expect.objectContaining({ model: 'memory' }), expect.objectContaining({ cachePurpose: 'memory' }));
     expect(consolidate).toHaveBeenCalledWith(expect.objectContaining({ modelPath: '/character', processedThroughCount: 2 }));
@@ -329,7 +329,7 @@ describe('plugin conversation persona injection', () => {
     expect(userText).toContain('id=2904725137');
     expect(userText).toContain('称呼=阿霓');
     expect(userText).toContain('原话');
-    expect(open).toHaveBeenCalledWith({ source: 'astrbot', conversationId: 'qq:group:30003', senderId: '2655314552' });
+    expect(open).toHaveBeenCalledWith({ channelKey: 'qq:group:30003', source: 'astrbot', conversationId: 'qq:group:30003', senderId: '2655314552' });
     expect(open).not.toHaveBeenCalledWith(expect.objectContaining({ senderId: '2904725137' }));
     expect(open).not.toHaveBeenCalledWith(expect.objectContaining({ senderId: '10086' }));
     const toolText = vi.mocked(runSkillLoop).mock.lastCall![0].text;

@@ -236,6 +236,7 @@ export class AiService {
       trace.record('llm.ask', { requestId: request.id });
       const result = await this.llm.ask(request.text.trim(), {
         requestId: request.id,
+        receivedAt: request.createdAt,
         trace,
         images,
         cue: presence,

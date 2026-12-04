@@ -21,6 +21,7 @@ export interface Stage2LLMConfig {
 }
 
 export interface Stage2LLMRequest {
+  occurredAt?: number;
   readonly images?: readonly string[];
   captureBenchmark?: (payload: string) => void;
   signal?: AbortSignal;
@@ -48,6 +49,7 @@ export interface Stage2LLMRequest {
   onReasoningSummary?: (event: ReasoningSummaryEvent) => void;
   // 流式增量回调：每次收到模型增量文本时触发
   hasPublishedSentence?: () => boolean;
+  onAttempt?: (data: { attempt: number; durationMs: number; responseLength: number; reason: string }) => void;
   onAttemptDiscarded?: () => void;
   onStreamDelta?: (event: {
     deltaText: string;

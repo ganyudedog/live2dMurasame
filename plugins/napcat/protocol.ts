@@ -110,6 +110,8 @@ export function readMessage(value: unknown, wakeWords: readonly string[], privat
   const conversationId = `qq:${group ? 'group' : 'user'}:${target}`;
   return {
     self,
+    receivedAt: Date.now(),
+    occurredAt: typeof value.time === 'number' && Number.isFinite(value.time) && value.time > 0 ? value.time * 1000 : undefined,
     messageId,
     conversationId,
     requestId: `${self}:${conversationId}:${messageId}`,

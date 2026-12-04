@@ -196,7 +196,7 @@ describe('progressive skill loop', () => {
     const session = setup();
     const complete = vi.fn(async () => call('loadSkill', { name: 'settings' }));
     const result = await runSkillLoop({ config: {}, text: 'settings', requestId: 'bounded', session, complete });
-    expect(complete).toHaveBeenCalledTimes(8);
+    expect(complete).toHaveBeenCalledTimes(100);
     expect(result.context).toContain('上限');
     expect(result.error).toContain('上限');
   });

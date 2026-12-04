@@ -22,13 +22,14 @@ const registerMemoryIpcImpl = ({ live2dEnvironmentService, modelEnvironmentServi
   });
   ipcMain.handle('ddd:modelenv:memory:recent', (_event, payload: unknown = {}) => {
     const body = isRecord(payload) ? payload : {};
-    return modelEnvironmentService.loadRecentMemoryTurns(currentPath(body.modelPath), { archive: body.archive, limit: 10 });
+    return modelEnvironmentService.loadRecentMemoryTurns(currentPath(body.modelPath), { archive: body.archive, includePersonal: body.includePersonal === true, limit: 10 });
   });
   ipcMain.handle('ddd:modelenv:memory:episodes:recall', (_event, payload: unknown = {}) => {
     const body = isRecord(payload) ? payload : {};
     const target = currentPath(body.modelPath);
     if (!target) return { status: 'empty', modelPath: null, modelKey: null, dates: [], matches: [], text: '' };
     const result = modelEnvironmentService.recallMemoryEpisodes(target, {
+      includePersonal: body.includePersonal === true,
       dates: body.dates,
       archive: body.archive,
       query: body.query,

@@ -41,7 +41,7 @@ function codexExecutable() {
 
 // One stdio transport per active task isolates approval requests and process failures.
 export function openServer(cwd, onMessage, onClose) {
-  const child = spawn(codexExecutable(), ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  const child = spawn(codexExecutable(), ['-c', 'tool_output_token_limit=1000000', 'app-server'], { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   const pending = new Map();
   let next = 0, closed = false;
   const lines = createInterface({ input: child.stdout });
@@ -64,7 +64,7 @@ export function openServer(cwd, onMessage, onClose) {
       const call = pending.get(msg.id);
       if (!call) return;
       pending.delete(msg.id);
-      if (msg.error) call.reject(Object.assign(new Error(bounded(msg.error.message)), { code: msg.error.code }));
+      if (msg.error) call.reject(Object.assign(new Error(bounded(msg.error.message)), { code: msg.error.code, rpcMethod: call.method }));
       else call.resolve(msg.result);
     } catch (error) { close(error); }
   });
@@ -75,143 +75,340 @@ export function openServer(cwd, onMessage, onClose) {
   return { send, close, request(method, params) {
     const id = ++next, call = deferred();
     send({ method, id, params });
-    pending.set(id, call);
+    pending.set(id, { ...call, method });
     return call.promise;
   } };
 }
 
-const instructions = '每次用 cwd 指定绝对工作目录。Codex 插件自行保存受信目录，与 shell.run 的 shellReadRoots 无关。收到 CODEX_CWD_NOT_TRUSTED 时，向用户确认是否信任该目录，不要查询或修改 shellReadRoots。只有用户明确要求时才 trust 或 newTask。收到 needs_approval 时结束工具循环，向用户说明操作，等待下一轮明确答复，再传 approvalId 和 decision。不得自行批准。';
-const parameters = { type: 'object', additionalProperties: false, required: ['cwd'], properties: {
+const instructions = '普通聊天不派工。询问进度或追问为何没有回复，只用 status。首次明确派工用 run，续做用 continue 和已有任务 ID。若线程占用导致未启动，只有用户明确要求重试时才用 continue，省略 task 即重试原指令。只有用户明确要求另开独立线程才用 new。接到 queued 或 running 就结束本轮，完成由原渠道主动回报。同轮不得重复提交。需要审批时等待用户明确决定，再传 taskId、approvalId 和 decision。只有用户明确同意才 trust。';
+const parameters = { type: 'object', additionalProperties: false, properties: {
   images: { type: 'array', items: { type: 'string' }, maxItems: 4 },
-  cwd: { type: 'string', description: '本次调用的绝对工作目录；trust 只登记这个目录。' }, task: { type: 'string' }, newTask: { type: 'boolean' },
-  action: { type: 'string', enum: ['run', 'trust', 'untrust', 'answer'] }, approvalId: { type: 'string' }, decision: { type: 'string', enum: ['accept', 'decline'] },
+  cwd: { type: 'string' }, task: { type: 'string' }, taskId: { type: 'string' },
+  action: { type: 'string', enum: ['run', 'new', 'continue', 'status', 'trust', 'untrust', 'answer'] },
+  approvalId: { type: 'string' }, decision: { type: 'string', enum: ['accept', 'decline'] },
 } };
 
+const EXECUTION_MS = 20 * 60_000;
+const pending = status => ['queued', 'running', 'needs_approval'].includes(status);
+const scopeKey = ctx => JSON.stringify([ctx.source, ctx.conversationId, ctx.senderId ?? '']);
+const beforeTurn = phase => ['initialize', 'thread/start', 'thread/resume'].includes(phase);
+const writerConflict = row => row.threadId && row.final === 'thread ' + row.threadId + ' already has an active writer';
+const busyDetail = row => '原线程 ' + row.threadId + ' 正由其他写入方使用，本次任务未启动。占用释放后可以明确要求继续此任务。';
+const summary = row => ({
+  id: row.id, status: row.status, completed: row.status === 'completed', cwd: row.cwd,
+  task: bounded(row.task, 300), phase: row.phase, threadId: row.threadId, progress: row.progress,
+  ...(row.approvalId ? { approvalId: row.approvalId } : {}), final: row.final,
+});
+
 export function createService(connect = openServer, sleep = delay) {
-  const queue = [], active = new Map();
-  let stopped = false;
-  const pump = () => {
-    while (!stopped && active.size < 3) {
-      const index = queue.findIndex(job => !active.has(job.scope));
-      if (index < 0) break;
-      const [job] = queue.splice(index, 1);
-      active.set(job.scope, job);
-      void run(job).then(value => job.reply.resolve(value), error => job.reply.reject(error)).finally(() => {
-        active.delete(job.scope);
-        pump();
-      });
+  const live = new Map();
+  const images = new Map();
+  const traces = new Map();
+  const reconciling = new Map();
+  let host, rows = [], stopped = false;
+  let reportRetry;
+  function save() { host.storage.set('tasks', rows); }
+  function publish(row, id, detail) {
+    (row.reports ??= []).push({ id, detail, status: row.status });
+    save();
+    flushReport(row);
+  }
+  function flushReport(row) {
+    if (!row.route || !host.publishResult) return;
+    if (row.report) {
+      (row.reports ??= []).push({ ...row.report, status: row.status });
+      delete row.report;
     }
-  };
-  const facts = (job, status, final = '') => ({ status, completed: status === 'completed', actions: [...job.actions], paths: [...job.paths], final: bounded(final, 3000) });
-  function attempt(job) {
+    while (row.reports?.length) {
+      const { id, detail, status } = row.reports[0];
+      try {
+        host.publishResult(row.route, id, row.id, status, detail);
+      } catch (error) {
+        host.report?.('task.report.pending', { taskId: row.id, reason: bounded(error.message) }, true);
+        if (!reportRetry && !stopped) {
+          reportRetry = setTimeout(() => {
+            reportRetry = undefined;
+            rows.forEach(flushReport);
+          }, 5000);
+          reportRetry.unref?.();
+        }
+        return;
+      }
+      row.reports.shift();
+      save();
+    }
+  }
+  function activate(next) {
+    if (host) return;
+    host = next;
+    rows = host.storage.get('tasks') ?? [];
+    for (const row of rows) {
+      // Older versions saved the exact resume rejection as unknown. Correct the record
+      // without submitting a turn or issuing a second report for the original request.
+      if (!row.phase && row.status === 'unknown' && !row.turnId && !row.progress && writerConflict(row)) {
+        row.phase = 'thread/resume';
+        row.status = 'failed';
+        row.final = busyDetail(row);
+        save();
+      }
+      if (row.status === 'running' && beforeTurn(row.phase)) {
+        row.status = 'failed';
+        publish(row, row.requestKey, '宿主在提交本轮执行前退出，任务未启动。');
+      } else if (['running', 'needs_approval'].includes(row.status)) {
+        row.status = 'unknown';
+        delete row.approvalId;
+        publish(row, row.requestKey + '-unknown', '宿主重启，原执行结果待核实。');
+      } else if (row.status === 'queued' && row.hasImages) {
+        row.status = 'failed';
+        publish(row, row.requestKey, '重启后图片已失效，请重新提交附件。');
+      } else flushReport(row);
+      if (row.status === 'unknown' && row.threadId && row.turnId) void reconcile(row);
+    }
+    pump();
+  }
+  function pump() {
+    if (stopped) return;
+    for (const row of rows) {
+      if (live.size >= 3) break;
+      if (row.status !== 'queued' || [...live.values()].some(job => job.lane === row.lane)) continue;
+      const job = { lane: row.lane, remaining: EXECUTION_MS };
+      live.set(row.id, job);
+      row.status = 'running';
+      row.phase = 'initialize';
+      save();
+      const observability = traces.get(row.id);
+      const execute = span => {
+        const work = attemptSpan => { job.span = attemptSpan; return run(row, job); };
+        return span ? span.withSpan('executor.attempt', { attributes: { taskId: row.id } }, work) : work();
+      };
+      const result = observability ? observability.withSpan('codex.task', { attributes: { taskId: row.id } }, execute) : execute();
+      void result.finally(() => {
+        traces.delete(row.id);
+        images.delete(row.id);
+        live.delete(row.id);
+        pump();
+      }).catch(error => host.report?.('task.persist.failed', { taskId: row.id, reason: bounded(error.message) }, true));
+    }
+  }
+  function attempt(row, job) {
     const end = deferred();
-    let finished = false;
-    function finish(result, error) {
+    const phase = value => {
+      row.phase = value;
+      save();
+      job.span?.event(value);
+    };
+    let finished = false, timer, started;
+    const pause = () => {
+      clearTimeout(timer);
+      if (started !== undefined) job.remaining -= Date.now() - started;
+      started = undefined;
+    };
+    const finish = (error) => {
       if (finished) return;
       finished = true;
-      job.approval = null;
-      if (error) end.reject(error); else end.resolve(result);
-    }
-    const server = connect(job.cwd, msg => {
+      pause();
+      if (error) end.reject(error); else end.resolve();
+    };
+    const resume = () => {
+      started = Date.now();
+      timer = setTimeout(() => finish(new Error('执行期限已到，结果待核实')), Math.max(0, job.remaining));
+      timer.unref?.();
+    };
+    let server;
+    server = connect(row.cwd, msg => {
       if (finished) return;
       const { id, method, params = {} } = msg;
+      const belongsToTurn = !beforeTurn(row.phase) && (!params.threadId || params.threadId === row.threadId)
+        && (!row.turnId || !(params.turnId || params.turn?.id) || (params.turnId || params.turn?.id) === row.turnId);
+      if (!belongsToTurn) {
+        if (id !== undefined) server.send({ id, error: { code: -32600, message: 'Request outside the submitted turn' } });
+        return;
+      }
       if (id !== undefined) {
-        if (['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)) {
-          if (job.approval) return finish(null, new Error('Overlapping approval requests'));
-          const token = randomUUID();
-          job.approval = { id, token, requestId: job.requestId };
-          job.traceLink = job.span?.context();
-          job.span?.event('approval.requested');
-          job.reply.resolve({ ...facts(job, 'needs_approval'), approvalId: token, operation: bounded(params.command || job.currentOperation || method), reason: bounded(params.reason) });
-        } else server.send({ id, error: { code: -32601, message: 'Unsupported server request' } });
+        if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)) {
+          server.send({ id, error: { code: -32601, message: 'Unsupported server request' } }); return;
+        }
+        if (job.answer) return finish(new Error('Overlapping approval requests'));
+        pause();
+        row.status = 'needs_approval';
+        row.progress = bounded(params.command || params.reason || method);
+        row.approvalId = randomUUID();
+        job.span?.event('approval.requested');
+        publish(row, row.approvalId, JSON.stringify({ operation: row.progress, approvalId: row.approvalId }));
+        job.answer = (decision, answerKey) => {
+          job.lastAnswerKey = answerKey;
+          job.answer = undefined;
+          row.status = 'running';
+          delete row.approvalId;
+          save();
+          resume();
+          server.send({ id, result: { decision } });
+        };
+      } else if (method === 'turn/started' && params.turn?.id) {
+        row.turnId = params.turn.id;
+        phase('turn/started');
       } else if (method === 'item/started' || method === 'item/completed') {
         const item = params.item ?? {};
         if (item.type === 'commandExecution' || item.type === 'fileChange') {
           job.startedWork = true;
-          job.currentOperation = bounded(item.command || item.changes?.map(c => c.path).join(', '));
-          if (method === 'item/completed' && job.actions.size < 16) job.actions.add(bounded(job.currentOperation, 200));
-          for (const c of [...(item.changes ?? []), ...(item.commandActions ?? [])]) if (c.path && job.paths.size < 24) job.paths.add(bounded(c.path, 260));
-        } else if (item.type === 'agentMessage' && method === 'item/completed') job.final = bounded(redactImageData(String(item.text ?? ''), job.images), 3000);
+          row.progress = bounded(item.command || item.changes?.map(change => change.path).join(', ') || item.type);
+          save();
+        } else if (item.type === 'agentMessage' && method === 'item/completed') {
+          row.final = bounded(redactImageData(String(item.text ?? ''), images.get(row.id)), 3000);
+        }
       } else if (method === 'turn/completed') {
-        const turn = params.turn;
-        if (turn?.status === 'completed') finish(facts(job, 'completed', job.final));
-        else finish(null, Object.assign(new Error(bounded(turn?.error?.message || turn?.status || 'Turn failed')), { rateLimited: Object.values(turn?.error?.codexErrorInfo ?? {}).some(info => info?.httpStatusCode === 429) }));
+        if (params.turn?.status === 'completed') return finish();
+        finish(Object.assign(new Error(bounded(params.turn?.error?.message || params.turn?.status || 'Turn failed')), { terminal: true }));
       }
-    }, error => finish(null, error));
-    job.server = server;
+    }, error => finish(error));
+    job.close = () => finish(new Error('Plugin stopped'));
+    resume();
     void (async () => {
       await server.request('initialize', { clientInfo: { name: 'live2d_codex', version: '1.0' } });
-      server.send({ method: 'initialized' });
-      const threadId = job.newTask ? null : job.storage.get(job.scope);
-      const settings = { cwd: job.cwd, approvalPolicy: 'on-request', sandbox: 'danger-full-access' };
-      const result = await server.request(threadId ? 'thread/resume' : 'thread/start', threadId ? { ...settings, threadId } : settings);
       if (finished) return;
-      job.storage.set(job.scope, result.thread.id);
-      job.newTask = false;
-      const input = [{ type: 'text', text: job.task }, ...job.images.map(url => ({ type: 'image', url }))];
-      await server.request('turn/start', { threadId: result.thread.id, input });
-    })().catch(error => finish(null, error));
-    return end.promise.finally(() => { server.close(); job.server = null; });
+      server.send({ method: 'initialized' });
+      const settings = { cwd: row.cwd, approvalPolicy: 'on-request', sandbox: 'danger-full-access' };
+      const method = row.threadId ? 'thread/resume' : 'thread/start';
+      phase(method);
+      const thread = await server.request(method,
+        row.threadId ? { ...settings, threadId: row.threadId } : settings);
+      if (finished) return;
+      row.threadId = thread.thread.id;
+      save();
+      const input = [{ type: 'text', text: row.task }, ...(images.get(row.id) ?? []).map(url => ({ type: 'image', url }))];
+      phase('turn/start');
+      const turn = await server.request('turn/start', { threadId: row.threadId, input });
+      if (!finished && turn?.turn?.id && row.turnId !== turn.turn.id) { row.turnId = turn.turn.id; phase('turn/started'); }
+    })().catch(finish);
+    return end.promise.finally(() => { job.close = job.answer = undefined; server.close(); });
   }
-  async function run(job) {
-    for (let i = 0; ; i++) {
-      if (stopped) throw new Error('Plugin stopped');
-      requireTrustedDirectory(job.storage.get('directories') ?? [], directory(job.cwd));
-      try { return await attempt(job); }
-      catch (error) {
-        if (i >= 2 || stopped || job.startedWork || !(error.rateLimited || error.code === 429 || /\b429\b/.test(error.message))) throw error;
-        job.span?.event('retry.scheduled', { attempt: i + 1 });
-        await sleep(500 * (2 ** i));
+  async function run(row, job) {
+    try {
+      requireTrustedDirectory(host.storage.get('directories') ?? [], directory(row.cwd));
+      for (let i = 0; ; i++) {
+        try { await attempt(row, job); break; }
+        catch (error) {
+          if (stopped || i >= 2 || job.startedWork || !/\b429\b/.test(error.message)) throw error;
+          row.turnId = undefined;
+          row.phase = 'initialize';
+          save();
+          await sleep(500 * 2 ** i);
+          if (stopped) throw new Error('Plugin stopped');
+        }
       }
+      row.status = 'completed';
+    } catch (error) {
+      const rejected = error.rpcMethod === 'turn/start' && !row.turnId && !job.startedWork;
+      row.status = error.terminal || beforeTurn(row.phase) || rejected ? 'failed' : 'unknown';
+      row.final = bounded(error.message);
+      if (row.phase === 'thread/resume' && writerConflict(row)) row.final = busyDetail(row);
     }
+    delete row.approvalId;
+    publish(row, row.requestKey, row.final || row.progress || row.status);
   }
-  function execute(args, context, invocationId, { storage }) {
+  // Only reconcile a terminal result that names the original turn. Reading a thread never starts it.
+  function reconcile(row) {
+    if (reconciling.has(row.id)) return reconciling.get(row.id);
+    const work = (async () => {
+      let server, timer;
+      try {
+        server = connect(row.cwd, () => {}, () => {});
+        timer = setTimeout(() => server.close(), 10000);
+        await server.request('initialize', { clientInfo: { name: 'live2d_codex', version: '1.0' } });
+        server.send({ method: 'initialized' });
+        const data = await server.request('thread/read', { threadId: row.threadId, includeTurns: true });
+        const turn = data.thread?.turns?.find(item => item.id === row.turnId);
+        if (!turn || !['completed', 'failed', 'interrupted'].includes(turn.status)) return;
+        row.status = turn.status === 'completed' ? 'completed' : 'failed';
+        row.final = bounded(turn.error?.message || turn.items?.findLast(item => item.type === 'agentMessage')?.text || turn.status, 3000);
+        publish(row, row.requestKey + '-resolved', row.final);
+      } catch { /* The outcome remains unknown until the original turn can be read. */ }
+      finally { clearTimeout(timer); server?.close(); }
+    })().finally(() => reconciling.delete(row.id));
+    reconciling.set(row.id, work);
+    return work;
+  }
+  function execute(args, context, invocationId, runtime) {
     if (stopped) throw new Error('Plugin stopped');
-    imageStats(args.images);
-    const cwd = directory(args.cwd), action = args.action ?? 'run';
-    const dirs = storage.get('directories') ?? [];
+    activate(runtime);
+    const owner = context.principalId ?? context.owner ?? scopeKey(context);
+    const requestId = context.requestId ?? invocationId;
+    const requestKey = createHash('sha256').update(JSON.stringify([scopeKey(context), requestId])).digest('hex');
+    const action = args.action ?? 'run';
+    const cwd = args.cwd === undefined ? undefined : directory(args.cwd);
+    const dirs = host.storage.get('directories') ?? [];
     if (action === 'trust' || action === 'untrust') {
-      storage.set('directories', action === 'trust' ? [...new Set([...dirs, cwd])] : dirs.filter(d => d !== cwd));
+      if (!cwd) throw new Error('An absolute working directory is required');
+      host.storage.set('directories', action === 'trust' ? [...new Set([...dirs, cwd])] : dirs.filter(d => d !== cwd));
       return { completed: true, actions: [action], paths: [cwd], final: `${action}: ${cwd}` };
     }
-    const scope = 'thread.' + createHash('sha256').update(JSON.stringify([context.source, context.conversationId, context.senderId ?? ''])).digest('hex');
-    const requestId = context.requestId ?? invocationId;
-    const observed = context.observability;
-    const runObserved = (span) => {
-      if (action === 'answer') {
-        const job = active.get(scope), approval = job?.approval;
-        if (!approval || approval.token !== args.approvalId || job.cwd !== cwd || !['accept', 'decline'].includes(args.decision) || requestId === approval.requestId) throw new Error('No matching approval from a previous turn');
-        const continueAnswer = () => {
-          job.reply = deferred(); job.approval = null; job.requestId = requestId;
-          job.server.send({ id: approval.id, result: { decision: args.decision } });
-          return job.reply.promise;
-        };
-        return span?.withSpan ? span.withSpan('approval.continue', { links: job.traceLink ? [job.traceLink] : [], attributes: { taskId: scope } }, () => continueAnswer()) : continueAnswer();
+    const candidates = rows.filter(row => row.owner === owner && (!cwd || row.cwd === cwd)
+      && (!args.taskId || row.id === args.taskId));
+    if (action === 'status') {
+      const unresolved = candidates.filter(row => row.status === 'unknown' && row.turnId && row.threadId);
+      const view = () => candidates.length === 1 ? summary(candidates[0]) : { tasks: candidates.map(summary) };
+      return unresolved.length ? Promise.all(unresolved.map(reconcile)).then(view) : view();
+    }
+    if (action === 'answer') {
+      const row = candidates.find(item => item.approvalId && item.approvalId === args.approvalId);
+      const job = row && live.get(row.id);
+      if (!job?.answer || row.requestKey === requestKey || job.lastAnswerKey === requestKey || !['accept','decline'].includes(args.decision)) throw new Error('No matching approval from a previous turn');
+      const answer = () => job.answer(args.decision, requestKey);
+      if (context.observability && job.span) context.observability.withSpan('approval.continue', {
+        links: [job.span.context()], attributes: { taskId: row.id },
+      }, answer);
+      else answer();
+      return summary(row);
+    }
+    const already = rows.find(row => row.owner === owner && row.requests.includes(requestKey));
+    if (already) return summary(already);
+    if (!['continue', 'run', 'new'].includes(action)) throw new Error('Unknown action');
+    imageStats(args.images);
+    if (args.taskId && !candidates.length) throw new Error('Unknown task');
+    if (action !== 'new' && candidates.length > 1) return { status: 'choose_task', tasks: candidates.map(summary) };
+    let row = action === 'new' ? undefined : candidates[0];
+    if (action === 'continue' && !row) throw new Error('Unknown task');
+    if (row && (action === 'run' || pending(row.status) || row.status === 'unknown')) return summary(row);
+    const retryOriginal = action === 'continue' && row.status === 'failed' && beforeTurn(row.phase) && args.task === undefined;
+    if (retryOriginal && row.hasImages && !args.images?.length) throw new Error('请重新附上原任务的图片');
+    const task = retryOriginal ? row.task : args.task;
+    if (typeof task !== 'string' || !task.trim() || task.length > 32000) throw new Error('A non-empty task of at most 32000 characters is required');
+    const target = cwd ?? row?.cwd;
+    if (!target) throw new Error('An absolute working directory is required');
+    requireTrustedDirectory(dirs, target);
+    if (!row) {
+      row = { id: randomUUID(), cwd: target, owner, requests: [], lane: randomUUID() };
+      if (action !== 'new') {
+        const legacy = 'thread.' + createHash('sha256').update(scopeKey(context)).digest('hex');
+        row.threadId = host.storage.get(legacy);
       }
-      if (action !== 'run' || typeof args.task !== 'string' || !args.task.trim() || args.task.length > 32000) throw new Error('A non-empty task of at most 32000 characters is required');
-      requireTrustedDirectory(dirs, cwd);
-      if (active.get(scope)?.approval) throw new Error('Answer the pending approval first');
-      const start = (attempt) => {
-        const reply = deferred();
-        queue.push({ reply, scope, storage, requestId, cwd, task: args.task, images: args.images ?? [], newTask: args.newTask, actions: new Set(), paths: new Set(), final: '', span: attempt });
-        pump();
-        return reply.promise;
-      };
-      return span?.withSpan ? span.withSpan('executor.attempt', { attributes: { taskId: scope } }, start) : start();
-    };
-    if (!observed?.withSpan) return runObserved();
-    return observed.withSpan('codex.task', { attributes: { taskId: scope } }, runObserved);
+      rows.push(row);
+    }
+    row.route ??= runtime.captureReturnRoute?.();
+    traces.set(row.id, context.observability);
+    row.requestKey = requestKey;
+    row.requests.push(requestKey);
+    row.task = task.trim();
+    row.status = 'queued';
+    row.progress = row.final = '';
+    row.phase = undefined;
+    row.turnId = undefined;
+    row.hasImages = Boolean(args.images?.length);
+    if (row.hasImages) images.set(row.id, args.images);
+    save();
+    pump();
+    return summary(row);
   }
-  return { execute, dispose() {
+  return { activate, execute, dispose() {
     stopped = true;
-    for (const job of queue.splice(0)) job.reply.reject(new Error('Plugin stopped'));
-    for (const job of active.values()) job.server?.close();
+    clearTimeout(reportRetry);
+    for (const job of live.values()) job.close?.();
   } };
 }
 
 let service;
-export function activate() { service ??= createService(); process.once('exit', dispose); }
+export function activate(host) { service ??= createService(); service.activate(host); process.once('exit', dispose); }
 export function dispose() { process.off('exit', dispose); service?.dispose(); service = undefined; }
-export const commands = [{ name: 'codex.task', skill: 'codex', description: 'Run or resume a local Codex task; return facts to the calling turn.', instructions, parameters,
+export const commands = [{ name: 'codex.task', skill: 'codex', description: 'Submit a background task, query its status, or continue an existing thread.', instructions, parameters,
   journalExcludedArgs: ['images'], turnImageArgument: 'images',
   execute: (...args) => { if (!service) throw new Error('Plugin not active'); return service.execute(...args); } }];

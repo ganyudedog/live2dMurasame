@@ -34,13 +34,13 @@ export class MemoryService {
 
   dispose(): void {}
 
-  async resolve(userText = '', trace?: TraceScope, injectedSnapshot?: PetConfigSnapshot | null): Promise<ResolvedMemoryRuntime> {
+  async resolve(userText = '', trace?: TraceScope, injectedSnapshot?: PetConfigSnapshot | null, at?: number): Promise<ResolvedMemoryRuntime> {
     try {
       const snapshot = injectedSnapshot ?? this.getConfigSnapshot();
       const modelPath = snapshot?.activeModelPath ?? null;
       const memoryState = await this.repository.get(modelPath ?? undefined) ?? null;
       const recent = buildRecentConversation(modelPath ? await this.repository.loadRecentTurns({ modelPath }) : []);
-      const episodeQuery = resolveEpisodeQuery(userText);
+      const episodeQuery = resolveEpisodeQuery(userText, at);
       let episodeRecall: ResolvedMemoryRuntime['episodeRecall'];
       if (modelPath && episodeQuery.status === 'resolved') {
         episodeRecall = await this.repository.recallEpisodes({
@@ -92,7 +92,7 @@ export class MemoryService {
   }
 
   async persistConversation(runtime: ResolvedMemoryRuntime, userText: string, replyText: string, trace?: TraceScope,
-    execution: { requestId?: string; toolContext?: string; conversationId?: string; sender?: PetMemoryTurn['sender'] } = {}): Promise<void> {
+    execution: { at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive; requestId?: string; toolContext?: string; conversationId?: string; sender?: PetMemoryTurn['sender'] } = {}): Promise<void> {
     const modelPath = runtime.modelPath;
     const cleanUserText = String(userText ?? '').trim();
     const cleanReplyText = String(replyText ?? '').trim();

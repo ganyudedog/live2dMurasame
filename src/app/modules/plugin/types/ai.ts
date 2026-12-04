@@ -9,7 +9,16 @@ export type InteractionPolicy =
 export type DisplayLanguage = 'zh' | 'en' | 'ja' | 'ko';
 export type SpeakLanguage = 'all_zh' | 'all_en' | 'all_ja' | 'all_ko' | 'all_yue' | 'auto';
 
+export interface ChannelReport {
+  id: string;
+  requestId: string;
+  conversationId: string;
+  text: string;
+}
+
 export interface ConversationChannelOptions {
+  /** Called again with the same ID until the adapter confirms a platform receipt. */
+  readonly deliverReport?: (report: ChannelReport) => Promise<{ accepted: true; receiptId?: string } | 'pending' | 'unknown'>;
   readonly source: string;
   readonly conversationId: string;
   readonly interaction: InteractionPolicy;
@@ -30,6 +39,8 @@ export interface ConversationMemoryArchive {
 }
 
 export interface ConversationRequest {
+  readonly occurredAt?: number;
+  readonly receivedAt?: number;
   /** Current-message image data URLs. Up to four images, each at most 5 MiB decoded. */
   readonly images?: readonly string[];
   readonly isOwner?: boolean;

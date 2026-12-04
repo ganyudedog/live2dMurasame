@@ -21,11 +21,10 @@ export function parseReminder(input: unknown, speech?: string | null) {
   if (action === 'remove') return request;
   if (dueAt !== undefined && (dueAt <= Date.now() || !Number.isFinite(new Date(dueAt).getTime()))) throw Error('提醒时间必须在未来');
   if (schedule && (schedule.frequency === 'weekly') !== (schedule.weekday !== undefined)) throw Error('星期仅用于每周提醒，0 为星期日');
-  if ((dueAt && schedule) || (task && (sentence || request.speak_text))) throw Error('时间或内容类型冲突');
+  if (task && (sentence || request.speak_text)) throw Error('生成任务 task 不能同时提交成品句 sentence 或 speak_text');
   if (action === 'add' && (!(dueAt || schedule) || !(sentence || task))) throw Error('需要时间和成品句或生成任务');
   if ([sentence, request.speak_text].some((text) => text && !countdownReady(text))) throw Error('倒计时写成 {days:YYYY-MM-DD}');
   if (speech === null && request.speak_text) throw Error('未要求朗读，把要发出的话写在 sentence，不要提交 speak_text');
-  if (speech && sentence && !request.speak_text) throw Error('Missing reminder speak_text');
   return request;
 }
 export function cronFor(rule: NonNullable<ReminderToolRequest['schedule']>) {

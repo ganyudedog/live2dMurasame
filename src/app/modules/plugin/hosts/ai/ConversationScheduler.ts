@@ -1,4 +1,5 @@
 import { imageStats } from '../../../../../../shared/ai/turnImages.js';
+import type { ChannelReport } from '../../types/ai';
 import type {
   ConversationChannel,
   ConversationChannelOptions,
@@ -63,6 +64,12 @@ export class ConversationScheduler implements ConversationPool {
     );
     this.channels.add(channel);
     return channel;
+  }
+
+  async deliverReport(source: string, channelKey: string | undefined, report: ChannelReport) {
+    const channel = [...this.channels].find(({ options }) =>
+      options.source === source && options.conversationId === channelKey && options.deliverReport);
+    return channel?.options.deliverReport?.(report) ?? 'pending';
   }
 
   enqueue(job: PoolJob): 'running' | 'queued' | 'disposed' {
@@ -160,6 +167,7 @@ class PluginConversationChannel implements ConversationChannel {
   private enqueue(request: ConversationRequest): ConversationRequestResult {
     const requestId = request.requestId?.trim() || makeId('request');
     try { imageStats(request.images); } catch { return { requestId, accepted: false, reason: 'invalid' }; }
+    const receivedAt = request.receivedAt ?? Date.now();
     const text = request.text.trim() || (request.images?.length ? `[附有 ${request.images.length} 张图片]` : '');
     if (!text) return { requestId, accepted: false, reason: 'invalid' };
     if (this.disposed || this.closing || this.scheduler.isDisposed()) {
@@ -184,7 +192,7 @@ class PluginConversationChannel implements ConversationChannel {
     this.jobs.push({
       id: requestId,
       controller,
-      run: () => this.run(requestId, { ...request, requestId, text, ...(request.images ? { images: [...request.images] } : {}) }, controller),
+      run: () => this.run(requestId, { ...request, receivedAt, requestId, text, ...(request.images ? { images: [...request.images] } : {}) }, controller),
     });
     this.pump();
     return {
@@ -319,7 +327,7 @@ const normalizeOptions = (options: ConversationChannelOptions): ConversationChan
     : mode === 'interrupt'
       ? { mode: 'interrupt' as const, maxConcurrent, maxQueued }
       : { mode: 'concurrent' as const, maxConcurrent, maxQueued };
-    return {
+  return {
     ...options,
     source: options.source.trim() || 'plugin',
     conversationId: options.conversationId.trim() || 'conversation',

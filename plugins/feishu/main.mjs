@@ -49,6 +49,7 @@ const createTransport = (emit, report) => {
       if (previous) await previous.disconnect();
       if (channel !== next) return;
       next.on('message', async message => {
+        const receivedAt = Date.now();
         const resources = (message.resources ?? []).filter(item => item.type === 'image');
         const text = message.content?.trim() || (resources.length ? `[附有 ${resources.length} 张图片]` : '');
         if (channel !== next || !text || !message.chatId || !message.messageId || !message.senderId) return;
@@ -71,6 +72,7 @@ const createTransport = (emit, report) => {
         if (channel !== next) return;
         const isOwner = role === 'owner';
         emit('message', {
+          receivedAt, occurredAt: message.createTime > 0 ? message.createTime : undefined,
           images, imageError, isOwner, isDeveloper: role === 'developer',
           ...(isOwner && message.rawContentType === 'text' ? { userText: text } : {}),
           messageId: message.messageId,
@@ -104,14 +106,14 @@ const createTransport = (emit, report) => {
       }
     },
     stop,
-    async send({ replyTo, text }) {
+    async send({ replyTo, text, deliveryId }) {
       if (!channel || state !== 'connected') throw new Error('飞书长连接未连接');
-      const uuid = createHash('sha256').update(replyTo).digest('hex').slice(0, 32);
+      const uuid = createHash('sha256').update(deliveryId ?? replyTo).digest('hex').slice(0, 32);
       const result = await channel.rawClient.im.message.reply({
         path: { message_id: replyTo },
         data: { msg_type: 'text', content: JSON.stringify({ text }), uuid },
       });
-      if (result.code !== 0 || !result.data?.message_id) throw new Error(result.msg || '飞书未返回回复回执');
+      if (result.code !== 0 || !result.data?.message_id) throw Object.assign(new Error(result.msg || '飞书未返回回复回执'), { rejected: Boolean(result.code) });
       return { messageId: result.data.message_id };
     },
   };
@@ -165,18 +167,27 @@ export function startService(storage, report = () => {}) {
       }
     }
   }, report);
+  const deliveryKey = reply => reply.deliveryId ?? reply.messageId;
   async function deliver(reply) {
+    const id = deliveryKey(reply);
     const startedOn = connectionGeneration;
     try {
-      const key = `message.${reply.messageId}`;
-      if (!storage.get(key)?.replyMessageId) {
-        const receipt = await transport.send({ replyTo: reply.messageId, text: reply.text });
+      const key = reply.deliveryId ? `delivery.${id}` : `message.${reply.messageId}`;
+      const previous = storage.get(key);
+      if (reply.deliveryId && (previous?.submitting || previous?.unknown)) {
+        storage.set(key, { unknown: true });
+        storage.set('pendingReplies', (storage.get('pendingReplies') ?? []).filter(item => deliveryKey(item) !== id));
+        return;
+      }
+      if (!previous?.replyMessageId) {
+        if (reply.deliveryId) storage.set(key, { submitting: true });
+        const receipt = await transport.send({ replyTo: reply.messageId, text: reply.text, ...(reply.deliveryId ? { deliveryId: id } : {}) });
         storage.set(key, { replyMessageId: receipt.messageId });
-        const attempt = attempts.get(reply.messageId) ?? 0;
-        attempts.delete(reply.messageId);
+        const attempt = attempts.get(id) ?? 0;
+        attempts.delete(id);
         report('delivery.succeeded', { messageId: reply.messageId, attempt }, false);
       }
-      const remaining = (storage.get('pendingReplies') ?? []).filter(item => item.messageId !== reply.messageId);
+      const remaining = (storage.get('pendingReplies') ?? []).filter(item => deliveryKey(item) !== id);
       storage.set('pendingReplies', remaining);
       if (!remaining.length) {
         resetRetry();
@@ -184,16 +195,20 @@ export function startService(storage, report = () => {}) {
       }
     } catch (error) {
       const detail = error.response?.data;
+      if (reply.deliveryId) {
+        const knownRejected = detail?.code || error.rejected;
+        storage.set(`delivery.${id}`, knownRejected ? { rejected: true } : { unknown: true });
+      }
       const reason = detail?.code && detail?.msg ? `飞书 ${detail.code} · ${detail.msg}` : error.message;
       if (!disposed) {
         storage.set('deliveryError', reason);
-        const attempt = (attempts.get(reply.messageId) ?? 0) + 1;
-        attempts.set(reply.messageId, attempt);
+        const attempt = (attempts.get(id) ?? 0) + 1;
+        attempts.set(id, attempt);
         report(attempt === 1 ? 'delivery.failed' : 'delivery.retry', { messageId: reply.messageId, reason, attempt }, true);
         if (startedOn === connectionGeneration) scheduleRetry();
       }
     } finally {
-      sending.delete(reply.messageId);
+      sending.delete(id);
       // A reconnect may have occurred while the old request still awaited its receipt.
       if (!disposed && startedOn !== connectionGeneration) flush();
     }
@@ -201,8 +216,8 @@ export function startService(storage, report = () => {}) {
   function flush() {
     if (storage.get('connection') !== 'connected') return;
     for (const reply of storage.get('pendingReplies') ?? []) {
-      if (sending.has(reply.messageId)) continue;
-      sending.add(reply.messageId);
+      if (sending.has(deliveryKey(reply))) continue;
+      sending.add(deliveryKey(reply));
       void deliver(reply);
     }
   }
@@ -223,7 +238,7 @@ export function startService(storage, report = () => {}) {
       const reply = storage.get(key);
       if (!reply) return;
       const queued = storage.get('pendingReplies') ?? [];
-      if (!queued.some(item => item.messageId === reply.messageId)) storage.set('pendingReplies', [...queued, reply]);
+      if (!queued.some(item => deliveryKey(item) === deliveryKey(reply))) storage.set('pendingReplies', [...queued, reply]);
       storage.delete(key);
       flush();
     }

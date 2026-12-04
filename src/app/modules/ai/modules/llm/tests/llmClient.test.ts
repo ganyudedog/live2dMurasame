@@ -114,7 +114,8 @@ describe('provider prompt cache and streaming usage', () => {
     }
     await expect(requestStage2LLM(config, { userText: 'hello', stream })).resolves.toMatchObject({ rawText });
     expect(network.create).toHaveBeenCalledTimes(2);
-    expect(network.create.mock.calls[0]).toEqual(network.create.mock.calls[1]);
+    expect(network.create.mock.calls[0][0]).toEqual(network.create.mock.calls[1][0]);
+    expect(network.create.mock.calls[0][1].signal).not.toBe(network.create.mock.calls[1][1].signal);
   });
 
   it.each([

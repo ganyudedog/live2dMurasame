@@ -14,7 +14,7 @@ describe('LLM-backed memory consolidation', () => {
     const service = new MemoryService(() => ({ activeModelPath: 'model-a' }) as PetConfigSnapshot);
     const runtime = await service.resolve('可是我想听嘛');
     expect(runtime.historyMessages).toEqual([
-      { role: 'user', content: '【2026-10-23 12:00，Asia/Shanghai】\n能说你喜欢我吗' }, { role: 'assistant', content: '有些不好意思' },
+      { role: 'user', content: '【2026-10-23 12:00，Asia/Shanghai，旧档记录时间】\n能说你喜欢我吗' }, { role: 'assistant', content: '有些不好意思' },
     ]);
   });
 

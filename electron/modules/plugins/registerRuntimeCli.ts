@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type { BackendLogService } from '../logging/BackendLogService.js';
 import type { CliService } from '../cli/service/CliService.js';
@@ -8,6 +9,8 @@ import type { CommandContext } from '../cli/service/commandTypes.js';
 import { createObservability, createSpanId, isSpanContext, spanAttributes } from '../../../shared/logging/spanContext.js';
 
 interface RuntimeCliHost {
+  captureReturnRoute?: () => string;
+  publishResult: (routeId: string, id: string, taskId: string, status: string, detail: string) => void;
   storage: {
     get: (key: string) => unknown;
     set: (key: string, value: unknown) => void;
@@ -96,6 +99,19 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
     try {
       const loaded: unknown = await import(pathToFileURL(entry.servicePath).href);
       const runtimeHost: RuntimeCliHost = {
+        publishResult: (routeId, id, taskId, status, detail) => {
+          if (!/^[a-f0-9]{64}$/.test(routeId) || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error('Invalid task result');
+          const route = storage.get('kernel.routes', entry.id + '.' + routeId);
+          if (!isRecord(route)) throw new Error('Unknown task return route');
+          const reportId = createHash('sha256').update(JSON.stringify([entry.id, routeId, id])).digest('hex');
+          const reports = storage.get('kernel.results', 'reports');
+          const rows = Array.isArray(reports) ? reports : [];
+          if (storage.get('kernel.results', 'accepted.' + reportId) || rows.some(row => row.id === reportId)) return;
+          storage.set('kernel.results', 'reports', [...rows.filter(row =>
+            !storage.get('kernel.results', 'accepted.' + row.id)), {
+            ...route, id: reportId, taskId, status, detail: detail.slice(0, 6000), createdAt: Date.now(),
+          }]);
+        },
         storage: {
           get: (key) => storage.get(entry.id, key),
           set: (key, value) => storage.set(entry.id, key, value),
@@ -130,7 +146,15 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
               traceId: parent.traceId, parentSpanId: parent.spanId, pluginId: entry.id, command: command.name,
               sink: (span) => log.recordSpan?.(span), known,
             }) : undefined;
-            return command.execute(args, observability ? { ...context, observability } : context, invocationId, runtimeHost);
+            const captureReturnRoute = () => {
+              const route = { source: context.source, conversationId: context.conversationId, requestId: context.requestId,
+                channelKey: context.channelKey, trace: context.trace };
+              const routeId = createHash('sha256').update(JSON.stringify([entry.id, context.owner, route.source,
+                route.conversationId, route.requestId])).digest('hex');
+              storage.set('kernel.routes', entry.id + '.' + routeId, route);
+              return routeId;
+            };
+            return command.execute(args, observability ? { ...context, observability } : context, invocationId, { ...runtimeHost, captureReturnRoute });
           },
         }));
         trace.event('plugin.register');

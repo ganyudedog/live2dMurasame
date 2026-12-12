@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { createReadTool, createGrepTool, createFindTool, createLsTool, createEditTool, createWriteTool, createPowerShellTool } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { PiFileAccess } from '../PiFileAccess.js';
+import { readPiFile } from './registerFileRead.js';
 import { parseJsonSchemaArgs } from '../../service/jsonSchemaArgs.js';
 import type { CliService } from '../../service/CliService.js';
 import { WINDOWS_SHELL_COMMANDS, type ShellAccess } from '../windowsShellPolicy.js';
@@ -15,7 +16,10 @@ export function registerPiTools(cli: CliService, access: () => ShellAccess): voi
   const readFile = (file: string) => fs.readFile(guard.check(file));
   const writeFile = async (file: string, content: string) => { await fs.writeFile(guard.check(file), content, 'utf8'); };
   const factories = {
-    read: (cwd: string) => createReadTool(cwd, { operations: { readFile, access: async file => { await fs.access(guard.check(file)); } } }),
+    read: (cwd: string) => createReadTool(cwd, { operations: {
+      readFile: file => readPiFile(guard.check(file)),
+      access: async file => { await fs.access(guard.check(file)); },
+    } }),
     grep: (cwd: string) => ({
       ...createGrepTool(cwd),
       execute: async (_id: string, args: { pattern: string; path?: string; glob?: string; ignoreCase?: boolean; literal?: boolean; context?: number; limit?: number }, signal?: AbortSignal) => {
@@ -100,7 +104,10 @@ export function registerPiTools(cli: CliService, access: () => ShellAccess): voi
   for (const [name, factory] of Object.entries(factories)) {
     const tool = factory(process.cwd()) as AgentTool;
     cli.register(`pi.${name}`, {
+      audience: ['read', 'grep', 'find', 'ls'].includes(name) ? 'all' : 'skill',
+      omitFromEpisode: true,
       skill: 'files', description: tool.description.replace(' (respects .gitignore)', '').replace('Respects .gitignore. ', '') + ' All paths are restricted to configured shellReadRoots and exclude application userData.'
+        + (name === 'read' ? ' DOCX, PPT, PPTX, XLS, XLSX and text PDFs up to 20 MiB are converted to Markdown before line selection.' : '')
         + (name === 'powershell' ? ` This host allows these PowerShell cmdlets: ${WINDOWS_SHELL_COMMANDS.join(', ')}. Output is bounded in memory.` : ''), parameters: tool.parameters as Record<string, unknown>,
       schema: { parse: input => parseJsonSchemaArgs(tool.parameters as Record<string, unknown>, input) },
       executionMode: name === 'edit' || name === 'write' ? 'sequential' : undefined,

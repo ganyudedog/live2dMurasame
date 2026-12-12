@@ -169,3 +169,19 @@ it('无回复的取消和请求失败会结束等待并显示原因', async () =
   expect(control.chatError).toBe('连接失败');
   expect(control.chatSending).toBe(false);
 });
+
+it('纯文件请求将字节交给桌宠，面板显示数量并接收回复', async () => {
+  const pet = await bus('pet');
+  const control = await panel();
+  const files = [{ name: 'private.txt', bytes: new TextEncoder().encode('编号7391') }];
+  control.submitChat(undefined, files);
+  await flush();
+  const request = pet.chatRequest!;
+  expect(request.files).toEqual(files);
+  expect(request.text).toBe('');
+  expect(control.chatMessages.map(message => message.text)).toEqual(['[附有 1 个文件]', '正在思考中...']);
+  pet.publishChatResponse({ id: request.id, displayText: '编号为7391', status: 'done', error: null, updatedAt: Date.now() });
+  await flush();
+  expect(control.chatMessages.map(message => message.text)).toEqual(['[附有 1 个文件]', '编号为7391']);
+  expect(control.chatSending).toBe(false);
+});

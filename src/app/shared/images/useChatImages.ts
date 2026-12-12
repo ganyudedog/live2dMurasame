@@ -10,12 +10,11 @@ export interface ChatImageAttachment {
 }
 
 const hasFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
-const imageFiles = (files: ArrayLike<File> | null | undefined) =>
-  Array.from(files ?? []).filter((file) => file.type.startsWith('image/'));
+const documentName = /\.(txt|md|csv|docx|pptx?|xlsx?|pdf)$/i;
 
-/** 本轮待发送的图片：选择、粘贴、拖放都走这里；发送时一次性交出 data URL。 */
 export function useChatImages() {
   const [attachments, setAttachments] = useState<ChatImageAttachment[]>([]);
+  const [documents, setDocuments] = useState<File[]>([]);
   const [error, setError] = useState('');
   const [reading, setReading] = useState(false);
   const [dragDepth, setDragDepth] = useState(0);
@@ -26,6 +25,7 @@ export function useChatImages() {
 
   function clear() {
     revision.current++;
+    setDocuments([]);
     setAttachments([]);
     setError('');
     setReading(false);
@@ -36,12 +36,17 @@ export function useChatImages() {
     setError('');
   }
 
-  async function addFiles(files: readonly File[]) {
-    if (!files.length || reading) return;
+  async function addFiles(selected: readonly File[]) {
+    if (!selected.length || reading || locked.current) return;
+    const files = selected.filter(file => file.type.startsWith('image/'));
+    const docs = selected.filter(file => !file.type.startsWith('image/'));
+    if (docs.some(file => !documentName.test(file.name))) return setError('不支持此文件格式');
     const current = revision.current;
     setError('');
     try {
       checkImageCount(attachments.length + files.length);
+      if (docs.length) setDocuments(existing => [...existing, ...docs]);
+      if (!files.length) return;
       setReading(true);
       const urls = await readImageFiles(files);
       if (revision.current !== current) return;
@@ -56,10 +61,10 @@ export function useChatImages() {
   }
 
   const onPaste: ClipboardEventHandler<HTMLElement> = (event) => {
-    const images = imageFiles(event.clipboardData?.files);
-    if (!images.length) return;
+    const files = Array.from(event.clipboardData.files);
+    if (!files.length) return;
     event.preventDefault();
-    void addFiles(images);
+    void addFiles(files);
   };
 
   // dragenter/dragleave 会在子元素之间成对触发，用计数判断是否真的离开了投放区。
@@ -71,26 +76,38 @@ export function useChatImages() {
       if (!hasFiles(event)) return;
       event.preventDefault();
       setDragDepth(0);
-      const images = imageFiles(event.dataTransfer.files);
-      if (images.length) void addFiles(images);
-      else setError('只能添加图片文件');
+      void addFiles(Array.from(event.dataTransfer.files));
     },
   };
 
-  async function submit(send: (images?: readonly string[]) => void) {
+  async function submit(send: (images?: readonly string[], files?: readonly { name: string; bytes: Uint8Array }[]) => void) {
     if (locked.current || reading || error) return false;
     locked.current = true;
     try {
-      send(attachments.length ? attachments.map((item) => item.url) : undefined);
+      const current = revision.current;
+      const images = attachments.length ? attachments.map(item => item.url) : undefined;
+      if (documents.length) {
+        setReading(true);
+        const files = await Promise.all(documents.map(async file => ({ name: file.name,
+          bytes: new Uint8Array(await file.slice(0, 20 * 1024 * 1024 + 1).arrayBuffer()) })));
+        if (current !== revision.current) return false;
+        send(images, files);
+        setDocuments([]);
+      } else send(images);
       setAttachments([]);
       setError('');
       return true;
+    } catch {
+      setError('附件读取失败，请重新选择。');
+      return false;
     } finally {
+      setReading(false);
       locked.current = false;
     }
   }
 
   return {
+    documents, removeDocument: (index: number) => setDocuments(current => current.filter((_, i) => i !== index)),
     attachments, error, reading, dragging: dragDepth > 0, count: attachments.length, max: MAX_IMAGES,
     addFiles, remove, clear, dismissError: () => setError(''), onPaste, dropProps, submit,
   };

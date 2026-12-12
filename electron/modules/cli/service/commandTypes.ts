@@ -19,6 +19,7 @@ import type { Observability } from '../../../../shared/logging/spanContext.js';
 export type CommandSkill = string;
 
 export interface CommandContext {
+  onClose?: (cleanup: () => Promise<void>) => void;
   source: string;
   conversationId: string;
   senderId?: string;
@@ -38,7 +39,7 @@ export interface CommandContext {
 
 export interface CommandCatalogEntry {
   name: string;
-  audience: 'core' | 'skill';
+  audience: 'core' | 'skill' | 'all';
   description: string;
   skill: CommandSkill;
   parameters: Record<string, unknown>;
@@ -54,7 +55,7 @@ export interface CommandCatalogEntry {
 }
 
 export interface CliCommand<TArgs> {
-  audience?: 'core' | 'skill';
+  audience?: 'core' | 'skill' | 'all';
   schema: { parse: (input: unknown) => TArgs };
   description: string;
   skill: CommandSkill;

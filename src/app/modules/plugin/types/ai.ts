@@ -53,6 +53,7 @@ export interface ConversationRequest {
   readonly receivedAt?: number;
   /** Current-message image data URLs. Up to four images, each at most 5 MiB decoded. */
   readonly images?: readonly string[];
+  readonly files?: readonly import('../../../../../shared/ai/turnFiles').TurnFile[];
   readonly isOwner?: boolean;
   /** Source plugin commands this turn may offer to a non-owner. */
   readonly memberCommands?: readonly string[];

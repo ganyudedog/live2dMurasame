@@ -15,12 +15,17 @@ const scopeSchema = z.object({
 }).strict();
 
 interface BoundSession {
+  cleanup: Set<() => Promise<void>>;
   context: CommandContext;
   sender: WebContents;
 }
 
 export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliService }): (() => void) => {
   const sessions = new Map<string, BoundSession>();
+  async function close(id: string, session: BoundSession) {
+    sessions.delete(id);
+    await Promise.all([...session.cleanup].map(cleanup => cleanup()));
+  }
   const watched = new Set<number>();
   const trusted = (event: IpcMainInvokeEvent): void => {
     const url = new URL(event.senderFrame?.url ?? 'about:blank');
@@ -47,12 +52,17 @@ export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliSer
     };
     if ([...sessions.values()].filter((item) => item.sender === event.sender).length >= 256) throw new Error('Too many command sessions');
     const id = randomUUID();
-    sessions.set(id, { context, sender: event.sender });
+    const cleanup = new Set<() => Promise<void>>();
+    Object.defineProperty(context, 'onClose', { value: (release: () => Promise<void>) => {
+      if (sessions.has(id)) cleanup.add(release);
+      else void release();
+    } });
+    sessions.set(id, { context, sender: event.sender, cleanup });
     if (!watched.has(event.sender.id)) {
       watched.add(event.sender.id);
       event.sender.once('destroyed', () => {
         watched.delete(event.sender.id);
-        for (const [key, session] of sessions) if (session.sender === event.sender) sessions.delete(key);
+        for (const [key, session] of sessions) if (session.sender === event.sender) void close(key, session);
       });
     }
     return id;
@@ -64,12 +74,12 @@ export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliSer
     cli.finish(requireSession(event, id).context, requestId, result);
   });
   ipcMain.handle('cli:close', (event, id: unknown) => {
-    if (typeof id === 'string' && sessions.get(id)?.sender === event.sender) sessions.delete(id);
+    if (typeof id === 'string' && sessions.get(id)?.sender === event.sender) return close(id, sessions.get(id)!);
   });
   ipcMain.handle('cli:reply', (event, id: unknown, requestId: unknown, text: unknown) => cli.reply(requireSession(event, id).context, requestId, text));
   ipcMain.handle('cli:compact', (event, id: unknown, input: unknown) => cli.compact(requireSession(event, id).context, input));
   return () => {
-    sessions.clear();
+    for (const [id, session] of sessions) void close(id, session);
     for (const channel of ['cli:span', 'cli:open', 'cli:invoke', 'cli:close', 'cli:claim', 'cli:finish', 'cli:reply', 'cli:compact']) ipcMain.removeHandler(channel);
   };
 };

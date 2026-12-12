@@ -100,7 +100,7 @@ export class AiService {
       reaction(
         () => this.stateBus.chatRequest,
         (request) => {
-          if (!request || request.source !== 'text' || request.status !== 'pending' || (!request.text.trim() && !request.images?.length)) return;
+          if (!request || request.source !== 'text' || request.status !== 'pending' || (!request.text.trim() && !request.images?.length && !request.files?.length)) return;
           void this.processChatRequest(request).catch(() => undefined);
         },
       ),
@@ -192,16 +192,18 @@ export class AiService {
 
   async processChatRequest(input: ChatRequest): Promise<void> {
     if (this.disposed || !this.ownsConversationRuntime) return;
-    this.pendingRequests.set(input.id, input);
-    const persisted = this.savePendingRequests();
+    const { files, ...message } = input;
+    if (!files?.length) this.pendingRequests.set(input.id, input);
+    const persisted = files?.length ? undefined : this.savePendingRequests();
     if (persisted) await persisted;
     const item = this.inboxItems.get(input.id) ?? {
       kind: 'user' as const, requestId: input.id, source: 'local', channelKey: 'desktop',
       conversationId: 'desktop', isOwner: true, body: input.text,
+      files,
       ...(input.images?.length ? { images: [...input.images] } : {}),
     };
-    const completion = this.conversationInbox.enqueue(item, async () => {
-      await this.processChatRequestNow(input, item);
+    const completion = this.conversationInbox.enqueue(item, async ready => {
+      await this.processChatRequestNow({ ...message, text: ready.body }, ready);
       if (item.kind === 'task' && this.finalTextStatuses.get(input.id) !== 'done') {
         throw new Error(`任务回报没有生成可交付的回复（${this.finalTextStatuses.get(input.id) ?? '无终态'}）`);
       }

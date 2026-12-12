@@ -21,7 +21,7 @@ export interface CommandRequest {
 }
 export interface CommandDefinition {
   name: string;
-  audience?: 'core' | 'skill';
+  audience?: 'core' | 'skill' | 'all';
   description: string;
   skill: string;
   parameters: Record<string, unknown>;

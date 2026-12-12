@@ -112,6 +112,7 @@ export class OneBotConnection {
     action: string,
     params: Record<string, unknown>,
     timeout?: number,
+    onStream?: (frame: Record<string, unknown>) => void,
   ): Promise<{ ok: boolean; data?: unknown; unknown?: boolean }> {
     const socket = this.socket;
     if (!socket || !this.ready) return Promise.resolve({ ok: false });
@@ -123,7 +124,15 @@ export class OneBotConnection {
         resolve({ ok, data, ...(unknown ? { unknown } : {}) });
       };
       const timer = timeout ? setTimeout(() => finish(false, undefined, true), timeout) : undefined;
-      this.waiters.set(echo, finish);
+      this.waiters.set(echo, (ok, data, unknown) => {
+        if (ok && onStream && data && typeof data === 'object' && 'data_type' in data &&
+            (data.data_type === 'file_info' || data.data_type === 'file_chunk')) {
+          try { onStream(data as Record<string, unknown>); }
+          catch { finish(false); }
+          return;
+        }
+        finish(ok, data, unknown);
+      });
       try {
         socket.send(JSON.stringify({ action, params, echo }));
       } catch {

@@ -109,6 +109,7 @@ export const createDefaultConversationExecutor = (
       const conversation = conversations.get(key) ?? new PiConversation(key);
       conversations.set(key, conversation);
       const response = await runCoreAgent({
+        fileTexts: context.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: request.text, requestId: context.requestId, sender: request.sender, signal: context.signal, channelReady,
         sessionScope, openSession: scope => openCommandSession(scope ?? sessionScope),
         taskReport: context.inboxItem?.kind === 'task' ? context.inboxItem : undefined,

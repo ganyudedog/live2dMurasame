@@ -1,6 +1,7 @@
 import { isQqUserId } from './directory';
 
 export interface NapCatQuote {
+  files?: Record<string, unknown>[];
   images?: Record<string, unknown>[];
   speaker?: { id: string; displayName?: string };
   text: string;
@@ -30,6 +31,7 @@ function readSegments(value: unknown, self: string) {
     atSelf = false,
     replyId = '';
   const images: Record<string, unknown>[] = [];
+  const files: Record<string, unknown>[] = [];
   const mentions = new Map<string, { id: string; name?: string }>();
   for (const segment of value) {
     if (!record(segment) || !record(segment.data)) continue;
@@ -48,22 +50,27 @@ function readSegments(value: unknown, self: string) {
       }
     }
     if (segment.type === 'reply' && !replyId) replyId = id(d.id);
+    if (segment.type === 'file') {
+      files.push(d);
+      body = true;
+    }
     if (segment.type === 'face' || segment.type === 'image') {
       if (segment.type === 'image') images.push(d);
       body = true;
       text += segment.type === 'face' ? `[表情 ${id(d.id)}]` : '[图片]';
     }
   }
-  return { text: text.trim(), images, body, mentions: [...mentions.values()], atSelf, replyId };
+  return { text: text.trim(), images, files, body, mentions: [...mentions.values()], atSelf, replyId };
 }
 export function readQuote(value: unknown, self: string): NapCatQuote {
   const message = record(value) ? readSegments(value.message, self) : undefined;
-  if (!record(value) || !message?.text) return { available: false, text: '' };
+  if (!record(value) || !message || (!message.text && !message.files.length)) return { available: false, text: '' };
   const sender = record(value.sender) ? value.sender : {};
   const qq = id(sender.user_id);
   return {
     available: true,
-    text: message.text,
+    text: message.text || '[文件]',
+    ...(message.files.length ? { files: message.files } : {}),
     ...(message.images.length ? { images: message.images } : {}),
     ...(isQqUserId(qq)
       ? { speaker: { id: qq, displayName: cleanName(sender.card || sender.nickname) } }
@@ -105,7 +112,7 @@ export function readMessage(value: unknown, wakeWords: readonly string[], privat
     if (!word) return;
     text = text.slice(word.length).replace(separators, '');
   }
-  if (!text) return;
+  if (!text && !parsed.files.length) return;
   const sender = record(value.sender) ? value.sender : {};
   const conversationId = `qq:${group ? 'group' : 'user'}:${target}`;
   return {
@@ -118,6 +125,7 @@ export function readMessage(value: unknown, wakeWords: readonly string[], privat
     text,
     sender: { id: user, displayName: cleanName(sender.card || sender.nickname) },
     images: parsed.images,
+    files: parsed.files,
     mentions: parsed.mentions,
     replyId: parsed.replyId,
     archive: { platform: 'qq', scope: group ? ('group' as const) : ('private' as const), id: target },

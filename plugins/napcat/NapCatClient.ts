@@ -228,6 +228,105 @@ export class NapCatClient {
     }
     return imageFromBase64(btoa(parts.join('')), response.headers.get('Content-Type')?.split(';')[0]);
   }
+  private async readDocument(segment: Record<string, unknown>, message: Message) {
+    let name = String(segment.file_name ?? segment.file ?? segment.name ?? '');
+    const max = 20 * 1024 * 1024;
+    const oversized = () => ({ name, error: 'tooLarge' as const });
+    const fileId = segment.file_id ?? segment.id;
+    let stage = 'get_file';
+    try {
+      if (Number(segment.file_size ?? segment.size) > max) return oversized();
+      let encoded = String(segment.base64 ?? '');
+      let url = segment.url;
+      if (!encoded && fileId) {
+        const response = await this.socket.request('get_file', { file_id: fileId, file: fileId, base64: true }, 15000);
+        const data = response.ok ? response.data as { base64?: string; file_name?: string; url?: string; file_size?: number } | undefined : undefined;
+        if (Number(data?.file_size) > max) return oversized();
+        name = data?.file_name || name;
+        encoded = data?.base64 ?? '';
+        url = data?.url || url;
+        // NapCat in Docker returns a container path as url when enableLocalFile2Url is off.
+        if (!encoded && typeof url === 'string' && !/^https?:\/\//i.test(url)) {
+          stage = 'download_file_stream';
+          url = undefined;
+          let bytes: Uint8Array | undefined;
+          let offset = 0;
+          let index = 0;
+          let tooLarge = false;
+          const stream = await this.socket.request(stage, { file_id: fileId }, 30000, frame => {
+            if (frame.data_type === 'file_info') {
+              const size = Number(frame.file_size);
+              tooLarge = size > max;
+              if (bytes || tooLarge || !Number.isSafeInteger(size) || size < 0) throw Error('无效的文件大小');
+              bytes = new Uint8Array(size);
+              return;
+            }
+            if (!bytes || frame.index !== index || typeof frame.data !== 'string' ||
+                frame.data.length > Math.ceil((bytes.length - offset) / 3) * 4) throw Error('无效的文件分块');
+            const raw = atob(frame.data);
+            if (raw.length !== frame.size || offset + raw.length > bytes.length) throw Error('文件分块长度不符');
+            for (let i = 0; i < raw.length; i++) bytes[offset++] = raw.charCodeAt(i);
+            index++;
+          });
+          if (tooLarge) return oversized();
+          const end = stream.data as { data_type?: string; total_bytes?: number; total_chunks?: number } | undefined;
+          if (stream.ok && bytes && end?.data_type === 'file_complete' && end.total_bytes === offset &&
+              end.total_chunks === index && bytes.length === offset) return { name, bytes };
+        }
+      }
+      if (!encoded && !url && fileId) {
+        const group = message.archive.scope === 'group';
+        stage = group ? 'get_group_file_url' : 'get_private_file_url';
+        const params = group
+          ? { group_id: message.archive.id, file_id: fileId, busid: segment.busid ?? segment.bus_id ?? 0 }
+          : { user_id: message.sender.id, file_id: fileId };
+        const response = await this.socket.request(stage, params, 15000);
+        if (response.ok) url = (response.data as { url?: string } | undefined)?.url;
+      }
+      if (encoded) {
+        stage = 'decode';
+        encoded = encoded.replace(/^base64:\/\//, '');
+        if (encoded.length > Math.ceil(max / 3) * 4) return oversized();
+        const raw = atob(encoded);
+        if (raw.length > max) return oversized();
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        return { name, bytes };
+      }
+      const address = new URL(String(url));
+      if (!['http:', 'https:'].includes(address.protocol) || !/(^|\.)qq\.com(?:\.cn)?$/i.test(address.hostname)) {
+        throw new Error('无效的 QQ 文件地址');
+      }
+      address.protocol = 'https:';
+      stage = 'download';
+      const response = await fetch(address, { referrerPolicy: 'no-referrer', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(15000) });
+      if (!response.ok || !response.body) throw new Error('无法下载 QQ 文件');
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        size += chunk.value.length;
+        if (size > max) {
+          await reader.cancel();
+          return oversized();
+        }
+        chunks.push(chunk.value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return { name, bytes };
+    } catch {
+      this.options.logger.warn('file.download.failed', { requestId: message.requestId, stage });
+      return { name, error: 'io' as const };
+    }
+  }
+
   private async submit(admission: Admission) {
     const { message } = admission;
     if (this.stopped || (await this.outbox.hasReply(message.requestId))) return;
@@ -257,6 +356,9 @@ export class NapCatClient {
       return;
     }
     if (this.stopped || (message.archive.scope === 'private' && !privateUserAllowlist(this.directory).includes(message.sender.id))) return;
+    const documents = [...(message.files ?? []), ...(quote?.files ?? [])];
+    const files = await Promise.all(documents.map(segment => this.readDocument(segment, message)));
+    if (this.stopped) return;
     const turn = composeQqTurn({
       ...message,
       directory: this.directory,
@@ -274,6 +376,7 @@ export class NapCatClient {
     const result = this.channel!.sendText({
       ...turn,
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
       requestId: message.requestId,
       conversationId: message.conversationId,
       interactionKey: message.conversationId,

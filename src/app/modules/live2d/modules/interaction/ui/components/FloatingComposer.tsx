@@ -27,9 +27,9 @@ export const FloatingComposer = observer(({ service, style, onInteractivityChang
   }, [visible, onHeightChange]);
   if (!visible) return null;
 
-  const canSend = !attachments.reading && !attachments.error && Boolean(service.draft.trim() || attachments.count);
+  const canSend = !attachments.reading && !attachments.error && Boolean(service.draft.trim() || attachments.count || attachments.documents.length);
   const send = () => {
-    void attachments.submit(images => service.submit(images)).then(sent => {
+    void attachments.submit((images, files) => service.submit(images, files)).then(sent => {
       if (sent) { input.current?.blur(); onInteractivityChange(); }
     });
   };
@@ -53,6 +53,8 @@ export const FloatingComposer = observer(({ service, style, onInteractivityChang
       }} />
     <div className="flex items-center gap-2 px-2 pb-2" onMouseDown={(event) => event.preventDefault()}>
       <AttachImageButton images={attachments}
+        onPickingChange={(picking) => { service.setPicking(picking); onInteractivityChange(); }} />
+      <AttachImageButton documents images={attachments}
         onPickingChange={(picking) => { service.setPicking(picking); onInteractivityChange(); }} />
       <span className="min-w-0 flex-1 truncate text-[10px] text-muted-foreground/80">Enter 发送 · Shift+Enter 换行</span>
       <button type="button" aria-label="发送" title="发送" disabled={!canSend} onClick={send}

@@ -290,6 +290,7 @@ export class LlmService {
       const conversation = this.conversations.get(key) ?? new PiConversation(key);
       this.conversations.set(key, conversation);
       const llmResult = await runCoreAgent({
+        fileTexts: options.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: cleanText, requestId, signal: options.signal, channelReady,
         sessionScope: { source: 'local', conversationId: 'desktop' },
         taskReport: options.inboxItem?.kind === 'task' ? options.inboxItem : undefined,

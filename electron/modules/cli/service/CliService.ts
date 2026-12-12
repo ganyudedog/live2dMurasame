@@ -147,7 +147,7 @@ export class CliService {
   }
 
   claim(context: CommandContext, requestId: unknown, text: unknown): CommandClaim {
-    const body = z.string().max(50000).parse(text);
+    const body = z.string().parse(text);
     const key = this.workflowKey(context, requestId);
     const legacyKey = `workflow:${createHash('sha256').update(`${context.owner}\0${String(requestId)}`).digest('hex')}`;
     if (this.store.data.calls[legacyKey]) throw new Error('Legacy request has no conversation scope; inspect its task status before submitting a new request');
@@ -183,9 +183,15 @@ export class CliService {
     return this.conversations?.compact(context, input) ?? false;
   }
 
+  canReadFiles(context: CommandContext): boolean {
+    return context.local || (context.verifiedPrivateOwner === true && this.isAvailable(context));
+  }
+
   list(context: CommandContext): CommandCatalogEntry[] {
     const granted = this.isAvailable(context);
-    return [...this.commands].filter(([, definition]) => (context.local || !definition.localOnly)
+    return [...this.commands].filter(([name, definition]) => (context.local || !definition.localOnly)
+      && name !== 'files.read'
+      && (!name.startsWith('pi.') || this.canReadFiles(context))
       && (granted || definition.audience === 'core')).map(([name, definition]) => ({
       name,
       audience: definition.audience,
@@ -208,11 +214,15 @@ export class CliService {
     if (request.command === 'commands.list') return this.list(context);
     const definition = this.commands.get(request.command);
     if (!definition || (definition.localOnly && !context.local)) throw new Error('Command unavailable');
-    if (definition.audience !== 'core') this.authorize(context);
+    // files.read validates local paths separately and accepts member uploads.
+    if (definition.audience !== 'core' && request.command !== 'files.read') this.authorize(context);
+    if (request.command.startsWith('pi.') && !this.canReadFiles(context)) throw new Error('Command unavailable');
     const args = definition.schema.parse(request.args);
     if (Date.now() - request.issuedAt > 86400000 || request.issuedAt > Date.now() + 60000) {
       throw new Error('Invocation expired; explicitly submit a new request');
     }
+    // Attachment bytes and extracted text must never enter the durable command journal.
+    if (request.command === 'files.read') return definition.execute(args, context, request.invocationId);
     const keys = commandSourceIdentities(context.source).map(source => {
       const boundOwner = JSON.stringify([context.source, context.conversationId, context.senderId ?? '']);
       const owner = context.owner === boundOwner ? JSON.stringify([source, context.conversationId, context.senderId ?? '']) : context.owner;

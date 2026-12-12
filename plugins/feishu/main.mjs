@@ -2,6 +2,23 @@ import { checkImageCount, imageFromBase64, MAX_IMAGE_BYTES } from '../../shared/
 import { createHash } from 'node:crypto';
 import { LarkChannel } from '@larksuiteoapi/node-sdk';
 
+async function messageFile(channel, messageId, resource) {
+  const name = resource.fileName ?? '';
+  try {
+    const response = await channel.rawClient.im.messageResource.get({
+      path: { message_id: messageId, file_key: resource.fileKey }, params: { type: 'file' },
+    });
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.getReadableStream()) {
+      size += chunk.length;
+      if (size > 20 * 1024 * 1024) return { name, bytes: new Uint8Array(20 * 1024 * 1024 + 1) };
+      chunks.push(chunk);
+    }
+    return { name, bytes: new Uint8Array(Buffer.concat(chunks)) };
+  } catch { return { name, error: 'io' }; }
+}
+
 async function messageImages(channel, messageId, resources) {
   checkImageCount(resources.length);
   const images = [];
@@ -49,7 +66,7 @@ const createTransport = (emit, report) => {
       const appSecret = config?.appSecret?.trim();
       if (!appId || !appSecret) throw new Error('飞书 App ID 和 App Secret 不能为空');
       const next = new LarkChannel({
-        appId, appSecret, transport: 'websocket', loggerLevel: 2,
+        appId, appSecret, transport: 'websocket', loggerLevel: 2, includeRawEvent: true,
         safety: { batch: { text: { maxMessages: 1 }, media: { maxItems: 1 } } },
       });
       const previous = channel;
@@ -60,13 +77,29 @@ const createTransport = (emit, report) => {
       next.on('message', async message => {
         const receivedAt = Date.now();
         const resources = (message.resources ?? []).filter(item => item.type === 'image');
-        const text = message.content?.trim() || (resources.length ? `[附有 ${resources.length} 张图片]` : '');
-        if (channel !== next || !text || !message.chatId || !message.messageId || !message.senderId) return;
+        const documents = new Map((message.resources ?? []).filter(item => item.type === 'file')
+          .map(item => [item.fileKey, item]));
+        // 富文本的附件与正文并列，SDK 只提取正文内的资源。
+        if (message.rawContentType === 'post') {
+          const content = message.raw?.message?.content;
+          let post;
+          try { post = typeof content === 'string' ? JSON.parse(content) : content; }
+          catch { post = undefined; }
+          for (const file of Array.isArray(post?.files) ? post.files : []) {
+            if (!file?.file_key || file.is_folder) continue;
+            documents.set(file.file_key, { fileKey: file.file_key,
+              fileName: file.file_name || documents.get(file.file_key)?.fileName });
+          }
+        }
+        const attachments = [...documents.values()];
+        const text = message.rawContentType === 'file' ? '' : message.content?.trim() || (resources.length ? `[附有 ${resources.length} 张图片]` : '');
+        if (channel !== next || (!text && !attachments.length) || !message.chatId || !message.messageId || !message.senderId) return;
         if (message.chatType !== 'p2p' && !message.mentionedBot) return;
         const members = message.senderId.startsWith('ou_') ? await collaborators(next, appId) : [];
         const role = members.find(member => member.user_id === message.senderId)?.type;
         if (channel !== next) return;
         let images, imageError;
+        const files = await Promise.all(attachments.map(resource => messageFile(next, message.messageId, resource)));
         if (resources.length) {
           try { images = await messageImages(next, message.messageId, resources); }
           catch { imageError = '图片读取失败。本轮最多 4 张，每张不超过 5 MB，请重新发送。'; }
@@ -75,7 +108,7 @@ const createTransport = (emit, report) => {
         const isOwner = role === 'owner';
         emit('message', {
           receivedAt, occurredAt: message.createTime > 0 ? message.createTime : undefined,
-          images, imageError, isOwner, isDeveloper: role === 'developer',
+          images, imageError, files, isOwner, isDeveloper: role === 'developer',
           ...(isOwner && message.rawContentType === 'text' ? { userText: text } : {}),
           messageId: message.messageId,
           conversationId: message.chatId,
@@ -163,7 +196,13 @@ export function startService(storage, report = () => {}) {
       if (payload.conversationType === 'group' && !payload.mentionsBot) return;
       const key = `message.${payload.messageId}`;
       if (storage.get(key) !== undefined || (storage.get('seenMessages') ?? []).includes(payload.messageId)) return;
-      const { images, ...message } = payload;
+      const { images, files, ...message } = payload;
+      if (files?.length) {
+        const fileKey = `files.${message.messageId}`;
+        transientImages.add(fileKey);
+        storage.setTransient(fileKey, files);
+        message.fileCount = files.length;
+      }
       if (images?.length) {
         const imageKey = `images.${message.messageId}`;
         transientImages.add(imageKey);

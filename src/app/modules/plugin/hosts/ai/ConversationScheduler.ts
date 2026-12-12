@@ -27,7 +27,7 @@ export type PluginConversationExecutor = ((
   context: PluginConversationExecutionContext,
 ) => Promise<void>) & { dispose?: () => void };
 
-type Job = { id: string; controller: AbortController; run: () => Promise<void>; item: ConversationInboxItem; onFailure?: () => void };
+type Job = { id: string; controller: AbortController; run: (ready: ConversationInboxItem) => Promise<void>; item: ConversationInboxItem; onFailure?: () => void };
 type PoolJob = {
   key: string;
   group: string;
@@ -266,7 +266,7 @@ class PluginConversationChannel implements ConversationChannel {
     try { imageStats(request.images); } catch { return { requestId, accepted: false, reason: 'invalid' }; }
     const receivedAt = request.receivedAt ?? Date.now();
     const text = request.text.trim() || (request.images?.length ? `[附有 ${request.images.length} 张图片]` : '');
-    if (!text) return { requestId, accepted: false, reason: 'invalid' };
+    if (!text && !request.files?.length) return { requestId, accepted: false, reason: 'invalid' };
     if (this.disposed || this.closing || this.scheduler.isDisposed()) {
       return { requestId, accepted: false, reason: 'disposed' };
     }
@@ -294,9 +294,11 @@ class PluginConversationChannel implements ConversationChannel {
         kind: request.inboxKind === 'reminder' ? 'reminder' : 'user', requestId,
         source: this.options.source, channelKey: this.options.conversationId, conversationId,
         body: text, isOwner: request.isOwner === true, sender: request.sender,
-        archive: request.memoryArchive, images: request.images, reminderId: request.reminderId,
+        archive: request.memoryArchive, images: request.images, reminderId: request.reminderId, files: request.files,
       },
-      run: () => this.run(requestId, { ...request, receivedAt, requestId, text, ...(request.images ? { images: [...request.images] } : {}) }, controller),
+      run: ready => this.run(requestId, { ...request, files: undefined, receivedAt, requestId, text: ready.body,
+        ...(ready.fileResults && request.personalMemory ? { personalMemory: { userText: ready.body } } : {}),
+        ...(request.images ? { images: [...request.images] } : {}) }, controller, ready),
     });
     return {
       requestId,
@@ -331,7 +333,7 @@ class PluginConversationChannel implements ConversationChannel {
   }
 
   private submit(job: Job): void {
-    const completion = this.scheduler.inbox.enqueue(job.item, () => new Promise<void>((resolve, reject) => {
+    const completion = this.scheduler.inbox.enqueue(job.item, ready => new Promise<void>((resolve, reject) => {
       if (job.controller.signal.aborted || this.disposed) { reject(new Error('请求已取消')); return; }
       this.scheduled.add(job.id);
       const abort = () => {
@@ -342,7 +344,7 @@ class PluginConversationChannel implements ConversationChannel {
         key: this.poolKey(job.id), group: this.id, limit: this.maxConcurrent,
         onStart: () => this.active.add(job.id),
         run: async () => {
-          await job.run();
+          await job.run(ready);
           if (!this.terminal.has(job.id) && !job.controller.signal.aborted) {
             this.emit(job.id, publicFailure('executor ended without a terminal response'), job.controller);
           }
@@ -366,6 +368,7 @@ class PluginConversationChannel implements ConversationChannel {
     requestId: string,
     request: ConversationRequest,
     controller: AbortController,
+    ready: ConversationInboxItem,
   ): Promise<void> {
     if (controller.signal.aborted) return;
     const conversationId = this.conversations.get(requestId) ?? this.options.conversationId;
@@ -374,10 +377,7 @@ class PluginConversationChannel implements ConversationChannel {
       requestId,
       conversationId,
       signal: controller.signal,
-      inboxItem: { kind: request.inboxKind === 'reminder' ? 'reminder' : 'user', requestId,
-        source: this.options.source, channelKey: this.options.conversationId, conversationId,
-        body: request.text, isOwner: request.isOwner === true, archive: request.memoryArchive,
-        sender: request.sender, images: request.images, reminderId: request.reminderId },
+      inboxItem: ready,
       emit: (response) => this.emit(requestId, response, controller),
     });
   }

@@ -7,6 +7,7 @@ import { PluginCliGrants } from './infrastructure/PluginCliGrants.js';
 import { CallStore } from './infrastructure/CallStore.js';
 import { CliService } from './service/CliService.js';
 import { registerPiTools } from './infrastructure/commands/registerPiTools.js';
+import { registerFileRead, uploadRoot } from './infrastructure/commands/registerFileRead.js';
 import { registerConfigCommands } from './infrastructure/commands/registerConfigCommands.js';
 import { registerCoreQueryCommands } from './infrastructure/commands/registerCoreQueryCommands.js';
 import type { ModelCommandDependencies } from '../modelenv/application/updateModelConfiguration.js';
@@ -38,10 +39,23 @@ export const createCliModule = ({ directory, protectedRoot, log, ...dependencies
   const environment = dependencies.live2dEnvironmentService;
   const grants = new PluginCliGrants(environment);
   const readShellRoots = () => normalizeShellReadRoots(shellReadRootsOf(dependencies.live2dEnvironmentService.root.settings));
-  const shellAccess = () => ({ roots: existingDirectories(readShellRoots()), denied: [...new Set([path.resolve(protectedRoot), ...existingDirectories([protectedRoot])])] });
+  const shellAccess = () => {
+    const roots = existingDirectories(readShellRoots());
+    const denied = new Set([path.resolve(protectedRoot), ...existingDirectories([protectedRoot])]);
+    for (const temp of [uploadRoot, ...existingDirectories([uploadRoot])]) {
+      if (roots.some(root => {
+        const inside = path.relative(temp, root);
+        if (!path.isAbsolute(inside) && inside !== '..' && !inside.startsWith(`..${path.sep}`)) return true;
+        const relative = path.relative(root, temp);
+        return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
+      })) denied.add(temp);
+    }
+    return { roots, denied: [...denied] };
+  };
   const conversations = new ToolConversationService(new JsonToolConversationRepository(path.join(directory, 'conversations')));
   const cli = new CliService(store, grants, conversations, log);
   registerPiTools(cli, shellAccess);
+  registerFileRead(cli, shellAccess);
   registerConfigCommands(cli, dependencies);
   registerCoreQueryCommands(cli, dependencies, conversations);
   return { cli, dispose: () => store.collect() };

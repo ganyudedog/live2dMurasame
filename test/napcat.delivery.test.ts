@@ -1,3 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { CliService } from '../electron/modules/cli/service/CliService';
+import { CallStore } from '../electron/modules/cli/infrastructure/CallStore';
+import { registerFileRead } from '../electron/modules/cli/infrastructure/commands/registerFileRead';
 import { afterEach, expect, it, vi } from 'vitest';
 import { receiveTaskReports } from '../src/app/modules/plugin/hosts/ai/taskReports';
 import { NapCatClient } from '../plugins/napcat/NapCatClient';
@@ -326,6 +332,128 @@ it('persists failed and disconnected sends, resumes once, and confirms reminders
     next.client.dispose();
   }
 });
+it.each(['base64', 'url', 'stream'])('delivers a QQ document from %s through the host and core to the originating group', async mode => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-document-'));
+  const { client, socket, submissions } = await setup();
+  try {
+    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
+    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
+    const invoke = vi.fn(async (_id: string, request: unknown) => cli.invoke(request, {
+      source: 'plugin:live2d.napcat-bridge', local: false, owner: 'member', conversationId: 'qq:group:30003',
+    }));
+    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    const body = '蓝桥编号8934';
+    const url = 'https://files.qq.com/fixture';
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+    complete.mockImplementationOnce(({ messages }) => {
+      const prompt = JSON.stringify(messages);
+      expect(prompt).toContain('【文件内容】');
+      expect(prompt).not.toContain('secret.txt');
+      const id = prompt.match(/蓝桥编号(\d+)/)?.[1];
+      return fixtureText(JSON.stringify({ sentences: [{ display_text: '编号为' + id }] }));
+    });
+    const event = group('ai 编号是多少', 987);
+    socket.receive({ ...event, message: [...event.message, { type: 'file', data: { file_id: 'doc', file: 'secret.txt' } }] });
+    await vi.waitFor(() => expect(socket.sent[0]?.action).toBe('get_file'));
+    socket.receive({ echo: socket.sent[0].echo, status: 'ok', retcode: 0,
+      data: mode === 'stream' ? { url: '/container/secret.txt' } : mode === 'url' ? { url } : { base64: Buffer.from(body).toString('base64') } });
+    if (mode === 'stream') {
+      await vi.waitFor(() => expect(socket.sent[1]?.action).toBe('download_file_stream'));
+      const reply = (data: object) => socket.receive({ echo: socket.sent[1].echo, status: 'ok', retcode: 0, data });
+      const bytes = Buffer.from(body);
+      reply({ data_type: 'file_info', file_size: bytes.length });
+      [bytes.subarray(0, 2), bytes.subarray(2)].forEach((chunk, index) => {
+        reply({ data_type: 'file_chunk', index, size: chunk.length, data: chunk.toString('base64') });
+      });
+      reply({ data_type: 'file_complete', total_chunks: 2, total_bytes: bytes.length });
+    }
+    const sendIndex = mode === 'stream' ? 2 : 1;
+    await vi.waitFor(() => expect(socket.sent[sendIndex]?.action).toBe('send_group_msg'));
+    expect(submissions).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledWith('s', expect.objectContaining({ command: 'files.read' }));
+    expect(String(socket.sent[sendIndex].params.group_id)).toBe('30003');
+    expect(JSON.stringify(socket.sent[sendIndex].params.message)).toContain('编号为8934');
+    socket.ack(sendIndex, 'ok');
+  } finally {
+    await client.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('reports a failed DOCX conversion through the parent to the original QQ group', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-invalid-doc-'));
+  const { client, socket } = await setup();
+  try {
+    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
+    const uploads = path.join(root, 'uploads');
+    registerFileRead(cli, () => ({ roots: [], denied: [] }), uploads);
+    const invoke = async (_id: string, input: unknown) => cli.invoke(input, {
+      source: 'plugin:live2d.napcat-bridge', local: false, owner: 'member', conversationId: 'qq:group:30003',
+    });
+    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    complete.mockImplementationOnce(({ messages }) => {
+      const prompt = JSON.stringify(messages);
+      expect(prompt).toContain('读取失败（conversion）');
+      expect(prompt.toLowerCase()).not.toContain('failed.docx');
+      expect(fs.readdirSync(uploads)).toEqual([]);
+      return fixtureText('这份文档没能读取，请重新上传。');
+    });
+    const event = group('ai 请读一下 FAILED.DOCX', 988);
+    socket.receive({ ...event, message: [...event.message, { type: 'file', data: { file: 'failed.docx', base64: 'AQID' } }] });
+    await vi.waitFor(() => expect(socket.sent[0]?.action).toBe('send_group_msg'));
+    expect(String(socket.sent[0].params.group_id)).toBe('30003');
+    expect(JSON.stringify(socket.sent[0].params.message)).toContain('这份文档没能读取');
+    socket.ack(0, 'ok');
+  } finally {
+    await client.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['private', 'quote', 'unavailable'])('forwards QQ file content or download failure through the inbox: %s', async mode => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-transfer-'));
+  const { client, socket } = await setup();
+  try {
+    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
+    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
+    const invoke = async (_session: string, request: unknown) => cli.invoke(request, {
+      local: false, owner: 'member', source: 'plugin:live2d.napcat-bridge', conversationId: 'fixture',
+    });
+    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('发票编号4738')));
+    const expected = mode === 'unavailable' ? '无法下载文件' : '发票号码为4738';
+    complete.mockImplementationOnce(({ messages }) => {
+      const prompt = JSON.stringify(messages);
+      expect(prompt).toContain('【文件内容】');
+      expect(prompt).not.toContain('invoice.txt');
+      expect(prompt).not.toContain('读取失败（empty）');
+      expect(prompt).toContain(mode === 'unavailable' ? '读取失败（io）' : '发票编号4738');
+      if (mode === 'quote') expect(prompt).toContain('已取得');
+      return fixtureText(expected);
+    });
+    client.updateDirectory({ ...EMPTY_DIRECTORY, allowedPrivateUsers: ['20002'] });
+    const file = { type: 'file', data: { file_id: 'ref-id', file: 'invoice.txt', busid: 102 } };
+    const event = group('ai 现在能看了吗', 996);
+    socket.receive(mode === 'quote' ? { ...event, message: [{ type: 'reply', data: { id: '22' } }, ...event.message] }
+      : { ...event, message_type: 'private', message: [file] });
+    let index = 0;
+    const answer = async (action: string, data: unknown) => {
+      await vi.waitFor(() => expect(socket.sent[index]?.action).toBe(action));
+      socket.receive({ echo: socket.sent[index++].echo, status: 'ok', retcode: 0, data });
+    };
+    if (mode === 'quote') await answer('get_msg', { sender: { user_id: 40004 }, message: [file] });
+    await answer('get_file', { file: '/remote/invoice.txt', file_name: 'invoice.txt' });
+    await answer(mode === 'quote' ? 'get_group_file_url' : 'get_private_file_url',
+      mode === 'unavailable' ? {} : { url: 'https://files.qq.com/file' });
+    await vi.waitFor(() => expect(socket.sent[index]?.action).toBe(mode === 'quote' ? 'send_group_msg' : 'send_private_msg'));
+    expect(JSON.stringify(socket.sent[index].params.message)).toContain(expected);
+    socket.ack(index, 'ok');
+  } finally {
+    await client.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('downloads QQ CDN images without the renderer referrer', async () => {
   const { client, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
     turn.emit({ status: 'done', text: '收到' });

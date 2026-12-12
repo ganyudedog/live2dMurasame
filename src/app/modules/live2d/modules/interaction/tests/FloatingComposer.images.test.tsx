@@ -50,6 +50,30 @@ it('selects files in the pet composer and rejects an invalid selection before pu
   }
 });
 
+it.each(['drop', 'paste'])('submits a document without text via %s', async kind => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const bus = { composerDraft: '', publishChatRequest: vi.fn(), publishComposerDraft: vi.fn() };
+  const service = new FloatingComposerService(bus as unknown as StateBusService);
+  service.setFocused(true);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(() => root.render(<FloatingComposer service={service} style={{ left: 0, top: 0, width: 300 }} onInteractivityChange={() => {}} />));
+    const bytes = new TextEncoder().encode('document');
+    const file = { name: 'sample.xlsx', type: '' };
+    const event = new Event(kind, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, kind === 'drop' ? 'dataTransfer' : 'clipboardData', {
+      value: { types: ['Files'], files: [{ ...file, slice: () => ({ arrayBuffer: async () => bytes.buffer }) }] },
+    });
+    await act(() => { host.querySelector('textarea')!.dispatchEvent(event); });
+    await act(() => { host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click(); });
+    expect(bus.publishChatRequest).toHaveBeenCalledOnce();
+    const [submitted] = bus.publishChatRequest.mock.calls[0][0].files;
+    expect(submitted.name).toBe(file.name);
+    expect(Array.from(submitted.bytes)).toEqual(Array.from(bytes));
+  } finally { await act(() => root.unmount()); }
+});
+
 it('stays open while the file dialog is up and sends from the send button', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const bus = { composerDraft: '', publishChatRequest: vi.fn(), publishComposerDraft: vi.fn() };

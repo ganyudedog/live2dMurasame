@@ -4,9 +4,9 @@ import { feishuPlugin } from './index.tsx';
 import { ReminderRuntime } from '../../src/app/modules/ai/modules/reminders/ReminderRuntime';
 
 
-const sdk = vi.hoisted(() => ({ handlers: new Map(), reply: vi.fn(), create: vi.fn() }));
+const sdk = vi.hoisted(() => ({ handlers: new Map(), resource: vi.fn(), reply: vi.fn(), create: vi.fn() }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ LarkChannel: class {
-  rawClient = { im: { message: { reply: sdk.reply, create: sdk.create } }, application: { applicationCollaborators: {
+  rawClient = { im: { messageResource: { get: sdk.resource }, message: { reply: sdk.reply, create: sdk.create } }, application: { applicationCollaborators: {
     get: async () => ({ code: 0, data: { collaborators: [{ user_id: 'ou_owner', type: 'owner' }] } }),
   } } };
   on(name, listener) { sdk.handlers.set(name, listener); }
@@ -135,4 +135,65 @@ describe('Feishu channel', () => {
       stopService();
     }
   });
+});
+
+it.each(['file', 'post'])('hands a Feishu %s attachment to the inbox and replies to its original message', async type => {
+    const listeners = new Set();
+    const values = new Map();
+    const storage = {
+      get: key => values.get(key),
+      getTransient: key => values.get(`transient:${key}`),
+      setTransient(key, value) { values.set(`transient:${key}`, value); listeners.forEach(fn => fn(key)); },
+      set(key, value) { values.set(key, value); listeners.forEach(fn => fn(key)); },
+      delete(key) { values.delete(key); listeners.forEach(fn => fn(key)); },
+      deleteTransient(key) { const deleted = values.delete(`transient:${key}`); if (deleted) listeners.forEach(fn => fn(key)); return deleted; },
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    };
+    const report = vi.fn();
+    const stopService = startService(storage, report);
+    storage.set('settings', { enabled: true, appId: 'demo', appSecret: 'example' });
+
+    const { ConversationScheduler } = await import('../../src/app/modules/plugin/hosts/ai/ConversationScheduler');
+    const { CliService } = await import('../../electron/modules/cli/service/CliService');
+    const { CallStore } = await import('../../electron/modules/cli/infrastructure/CallStore');
+    const { registerFileRead } = await import('../../electron/modules/cli/infrastructure/commands/registerFileRead');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const os = await import('node:os');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-file-'));
+    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
+    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
+    const invoke = vi.fn(async (_id, input) => cli.invoke(input, { local: false, source: 'plugin:live2d.feishu', owner: 'member', conversationId: 'oc_doc' }));
+    vi.stubGlobal('window', { CliAPI: { open: async () => 'session', invoke, close: async () => {} } });
+    const execute = vi.fn(async (_options, request, turn) => {
+      const code = request.text.match(/编号(\d+)/)?.[1];
+      turn.emit({ status: 'done', text: '编号为' + code });
+    });
+    const scheduler = new ConversationScheduler(execute);
+    const disposers = [];
+    const context = { manifest: feishuPlugin.manifest, windowKind: 'pet', host: { ai: { openChannel: options => scheduler.openChannel(options) } }, storage, subscriptions: { add: fn => disposers.push(fn) } };
+    try {
+      sdk.resource.mockResolvedValueOnce({ getReadableStream: () => [Buffer.from('编号8692')] });
+      sdk.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_answer' } });
+      await feishuPlugin.activate(context);
+      const attachment = type === 'post'
+        ? { content: '这个能看吗', resources: [], raw: { message: { content: JSON.stringify({
+          files: [{ file_key: 'key_doc', file_name: 'private.txt', is_folder: false }],
+        }) } } }
+        : { content: '<file name="private.txt"/>', resources: [{ type: 'file', fileKey: 'key_doc', fileName: 'private.txt' }] };
+      await sdk.handlers.get('message')({ messageId: 'om_doc', chatId: 'oc_doc', senderId: 'ou_member',
+        chatType: 'p2p', rawContentType: type, ...attachment });
+      await vi.waitFor(() => expect(storage.get('message.om_doc')).toEqual({ replyMessageId: 'om_answer' }));
+      expect(sdk.resource).toHaveBeenCalledWith({ path: { message_id: 'om_doc', file_key: 'key_doc' }, params: { type: 'file' } });
+      expect(invoke).toHaveBeenCalledWith('session', expect.objectContaining({ command: 'files.read' }));
+      const question = type === 'post' ? '这个能看吗\n\n' : '';
+      expect(execute.mock.calls[0][1].text).toBe(question + '【文件内容】\n编号8692');
+      expect(storage.getTransient('files.om_doc')).toBeUndefined();
+      expect(sdk.reply).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: 'om_doc' }, data: expect.objectContaining({ content: expect.stringContaining('编号为8692') }) }));
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose();
+      await stopService();
+      vi.unstubAllGlobals();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
 });

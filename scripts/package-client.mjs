@@ -35,6 +35,8 @@ try {
     type: 'module',
     main: 'dist-electron/main.js',
     dependencies: {
+      '@earendil-works/pi-coding-agent': source.dependencies['@earendil-works/pi-coding-agent'],
+      '@firecrawl/anydoc': source.dependencies['@firecrawl/anydoc'],
       koffi: source.dependencies.koffi,
       zod: source.dependencies.zod,
     },

@@ -28,7 +28,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 interface RuntimeCliCommand {
-  audience: 'core' | 'skill';
+  audience: 'core' | 'skill' | 'all';
   name: string;
   skill: string;
   description: string;
@@ -76,7 +76,7 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
     const parameters = isRecord(item.parameters) ? item.parameters : { type: 'object', additionalProperties: false };
     return [{
       name: item.name,
-      audience: item.audience === 'core' ? 'core' : 'skill',
+      audience: item.audience === 'core' || item.audience === 'all' ? item.audience : 'skill',
       skill: item.skill,
       description: item.description,
       ...(typeof item.instructions === 'string' ? { instructions: item.instructions } : {}),

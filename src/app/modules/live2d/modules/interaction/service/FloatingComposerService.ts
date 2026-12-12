@@ -1,3 +1,4 @@
+import type { ChatRequest } from '@app/shared/state-bus/sharedStateTypes';
 import { actionBound, computed, makeObservable, observable } from 'mobx';
 import type { StateBusService } from '@app/shared/state-bus/StateBusService';
 
@@ -23,10 +24,10 @@ export class FloatingComposerService {
   setFocused(focused: boolean) { this.focused = focused; }
   setDraft(text: string) { this.stateBus.publishComposerDraft(text); }
   dismiss() { this.focused = false; this.picking = false; this.dismissed = true; }
-  submit(images?: readonly string[]) {
+  submit(images?: readonly string[], files?: ChatRequest['files']) {
     const text = this.draft.trim() || (images?.length ? `[附有 ${images.length} 张图片]` : '');
-    if (!text) return;
-    this.stateBus.publishChatRequest({ id: `text_${crypto.randomUUID()}`, text, ...(images?.length ? { images } : {}), source: 'text', status: 'pending', createdAt: Date.now() });
+    if (!text && !files?.length) return;
+    this.stateBus.publishChatRequest({ id: `text_${crypto.randomUUID()}`, text, ...(files?.length ? { files } : {}), ...(images?.length ? { images } : {}), source: 'text', status: 'pending', createdAt: Date.now() });
     this.setDraft(''); this.dismiss();
   }
 }

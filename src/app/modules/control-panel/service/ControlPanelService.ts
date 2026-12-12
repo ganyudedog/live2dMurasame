@@ -427,15 +427,16 @@ export class ControlPanelService {
     }
   }
 
-  submitChat(images?: readonly string[]): void {
+  submitChat(images?: readonly string[], files?: ChatRequest['files']): void {
     const text = this.chatDraft.trim() || (images?.length ? `[附有 ${images.length} 张图片]` : '');
-    if (!text || this.chatSending) return;
+    if ((!text && !files?.length) || this.chatSending) return;
     imageStats(images);
     const requestId = createId();
     const now = Date.now();
     const request: ChatRequest = {
       id: requestId,
       ...(images?.length ? { images } : {}),
+      ...(files?.length ? { files } : {}),
       text,
       source: 'text',
       status: 'pending',
@@ -547,7 +548,8 @@ export class ControlPanelService {
     runInAction(() => {
       const messages = this.chatMessages.filter((message) => message.requestId === request.id);
       if (request.source !== 'presence' && !messages.some((message) => message.role === 'user')) {
-        const message = createMessage('user', request.text, request.id, request.createdAt, request.source, 'done');
+        const text = request.text || (request.files?.length ? `[附有 ${request.files.length} 个文件]` : '');
+        const message = createMessage('user', text, request.id, request.createdAt, request.source, 'done');
         const images = request.images?.length ? request.images : undefined;
         this.chatMessages = [...this.chatMessages, images ? { ...message, images, imageCount: images.length } : message];
         if (images) void this.attachThumbnails(message.id, images);

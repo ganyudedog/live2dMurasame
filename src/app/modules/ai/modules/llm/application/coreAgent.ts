@@ -23,6 +23,7 @@ export interface CoreAgentOptions {
   parent?: { traceId: string; spanId: string };
   taskReport?: ConversationInboxItem;
   allowedSkillCommands?: readonly string[];
+  fileTexts?: string[];
   reply?: Stage2LLMRequest;
   onReminder?: (request: ReminderToolRequest) => Promise<unknown> | unknown;
   deliver: (id: string, text: string, origin: Origin, presentation: { sentences: ParsedSentence[] }) => Promise<void>;
@@ -78,7 +79,7 @@ export async function runCoreAgent(options: CoreAgentOptions): Promise<CoreAgent
   // Previously cached turns contain plain prose.
   const readReply = (text: string) => text.trimStart().startsWith('{') ? text : format([text]);
   const result = await options.conversation.run({
-    requestId: options.requestId, text, images: reply?.images, sender: options.sender,
+    requestId: options.requestId, text, fileTexts: options.fileTexts, images: reply?.images, sender: options.sender,
     trace: options.parent, settlement, channelReady: options.channelReady, signal: options.signal, sessionScope: options.sessionScope,
     config: options.config, persona, allowedSkillCommands: options.allowedSkillCommands,
     openSession: options.openSession,

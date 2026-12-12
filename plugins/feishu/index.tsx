@@ -31,7 +31,7 @@ export const feishuPlugin: PluginDefinition = {
         return 'pending';
       },
       source: `plugin:${context.manifest.id}`, conversationId: 'feishu', interaction: { mode: 'concurrent', maxConcurrent: 4, maxQueued: 8 }, speakLang: 'auto' });
-    type Message = { receivedAt?: number; occurredAt?: number; messageId: string; conversationId: string; conversationType: 'private' | 'group'; senderId: string; senderName?: string; text: string; isOwner?: boolean; isDeveloper?: boolean; userText?: string; imageCount?: number; imageError?: string };
+    type Message = { receivedAt?: number; occurredAt?: number; messageId: string; conversationId: string; conversationType: 'private' | 'group'; senderId: string; senderName?: string; text: string; isOwner?: boolean; isDeveloper?: boolean; userText?: string; fileCount?: number; imageCount?: number; imageError?: string };
     let active = true;
     const documentCommands = ['feishu.docx.read', 'feishu.docx.update', 'feishu.docx.create', 'feishu.docx.applyMarkdown', 'feishu.board.create', 'feishu.bitable.create'];
     const waiting = new Map<string, (text?: string) => void>();
@@ -90,6 +90,14 @@ export const feishuPlugin: PluginDefinition = {
     const consume = async (key: string) => {
       const message = await storage.get<Message | true | { replyMessageId: string } | { rejected: string }>(key);
       if (!active || !message || message === true || !('messageId' in message)) return;
+      const fileKey = `files.${message.messageId}`;
+      const files = message.fileCount ? await storage.getTransient<import('../../shared/ai/turnFiles').TurnFile[]>(fileKey) : undefined;
+      if (!active) return;
+      if (message.fileCount && files?.length !== message.fileCount) {
+        await storage.set(`reply.${message.messageId}`, { messageId: message.messageId, conversationId: message.conversationId,
+          text: '本轮文件已失效，请重新发送。' });
+        return;
+      }
       const imageKey = `images.${message.messageId}`;
       const images = message.imageCount ? await storage.getTransient<string[]>(imageKey) : undefined;
       if (!active) return;
@@ -100,13 +108,14 @@ export const feishuPlugin: PluginDefinition = {
       }
       const relationship = message.isOwner ? await context.host.ai?.getRelationship?.().catch(() => null) : null;
       if (!active) return;
-      const result = channel.sendText({ ...(images ? { images } : {}), isOwner: message.isOwner === true,
+      const result = channel.sendText({ ...(images ? { images } : {}), files, isOwner: message.isOwner === true,
         memberCommands: message.isDeveloper ? [...documentCommands, 'feishu.app.create'] : documentCommands, text: message.text, requestId: `feishu:${message.messageId}`, conversationId: message.conversationId,
         ...(message.isOwner && message.userText ? { personalMemory: { userText: message.userText } } : {}),
         ...(relationship?.line ? { systemPrompt: relationship.line } : {}),
         occurredAt: message.occurredAt, receivedAt: message.receivedAt,
         sender: { id: message.senderId, displayName: message.senderName }, memoryArchive: { platform: 'feishu', scope: message.conversationType, id: message.conversationId } });
       if (images) await storage.deleteTransient(imageKey);
+      if (files) await storage.deleteTransient(fileKey);
       if (!result.accepted && result.reason !== 'duplicate') {
         context.logger?.error('message.rejected', { reason: result.reason ?? 'unavailable', conversationId: message.conversationId });
         await storage.set(`reply.${message.messageId}`, { messageId: message.messageId, conversationId: message.conversationId, text: '当前无法接收这轮对话，请稍后重试。' });

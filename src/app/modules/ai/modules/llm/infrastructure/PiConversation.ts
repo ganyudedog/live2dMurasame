@@ -4,6 +4,7 @@ import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-co
 import type { CommandDefinition, CommandSession, CommandScope } from '../../../../../../../shared/cli/contracts';
 import type { SpanRecord } from '../../../../../../../shared/logging/spanContext.js';
 import type { Stage2LLMConfig } from '../domain/types';
+import { withoutFileNames } from '../domain/fileContent';
 import { buildRecentConversation } from '../domain/memory/recentConversation';
 import { createSkillAgent, piModel } from '../application/skillLoop';
 import { observation, resultContext, type LoopObservation } from '../domain/loopObservation';
@@ -32,6 +33,8 @@ export interface PiTurn {
   settlement?: Settlement;
   config: Stage2LLMConfig;
   persona: string;
+  fileTexts?: string[];
+  filePaths?: Set<string>;
   formatReply?: (messages: string[]) => string;
   signal?: AbortSignal;
   channelReady?: Promise<void>;
@@ -254,6 +257,8 @@ export class PiConversation {
     }
     finally { await session.close(); }
     turn.signal?.throwIfAborted();
+    const paths = turn.filePaths ?? new Set<string>();
+    turn = { ...turn, filePaths: paths, fileTexts: [...(turn.fileTexts ?? [])] };
     this.current = turn; this.output = []; this.toolContext = [];
     for (const row of this.saved.children) {
       if (row.status !== 'running' && (!row.consumedBy || row.consumedBy === `child:${row.id}`) && !row.delivered && row.origin) {
@@ -288,7 +293,8 @@ export class PiConversation {
     } finally { turn.signal?.removeEventListener('abort', abort); }
     const error = this.agent.state.errorMessage;
     if (error) throw new Error(error);
-    const result = { text: turn.formatReply?.(this.output) ?? this.output.join('\n').trim(), context: resultContext(this.toolContext) };
+    const text = turn.formatReply?.(this.output) ?? this.output.join('\n').trim();
+    const result = { text, context: withoutFileNames(resultContext(this.toolContext), paths) };
     if (!result.text) throw new Error('父 agent 本轮没有正文');
     this.saved.submitted[turn.requestId] = { status: 'done', result, body };
     const journal = await turn.openSession(turn.sessionScope).catch(() => null);
@@ -299,7 +305,7 @@ export class PiConversation {
   }
 
   private parentTools(catalog: CommandDefinition[], origin: PiTurn): AgentTool[] {
-    const tools = catalog.filter(item => item.audience === 'core' && item.skill !== 'management')
+    const tools = catalog.filter(item => (item.audience === 'core' || item.audience === 'all') && item.skill !== 'management')
       .map(item => this.commandTool(item, origin, origin.requestId));
     const skills = selectSkillCommands(catalog, origin.allowedSkillCommands);
     if (skills.length || origin.extraChildTools?.length) tools.push({
@@ -323,7 +329,9 @@ export class PiConversation {
         const { requestId, sender, trace, sessionScope, allowedSkillCommands } = origin;
         const row: ChildRecord = { id, toolCallId, status: 'running', origin: { requestId, sender, trace, sessionScope, allowedSkillCommands } };
         this.saved.children.push(row);
-        queueMicrotask(() => { void this.runChild(child, row, task, origin); });
+        const sections = origin.fileTexts?.map(text => `【文件内容】\n${text}`) ?? [];
+        const ticket = withoutFileNames([task, ...sections].join('\n\n'), origin.filePaths ?? []);
+        queueMicrotask(() => { void this.runChild(child, row, ticket, origin); });
         return { content: [{ type: 'text', text: JSON.stringify({ childId: id, status: 'running' }) }], details: { childId: id } };
       },
     });
@@ -338,12 +346,18 @@ export class PiConversation {
         if (!session) throw new Error('执行会话未就绪');
         try {
           const input = { ...args as Record<string, unknown> };
+          if (definition.skill === 'files' && typeof input.path === 'string') origin.filePaths?.add(input.path);
           const imageArgument = turnImageArgument(definition);
           if (imageArgument && origin.images?.length) input[imageArgument] = origin.images;
           if (taskId && definition.taskIdArgument) input[definition.taskIdArgument] = taskId;
           const result = await session.invoke({ command: definition.name, args: input,
             requestId, originRequestId: origin.requestId, invocationId: `${requestId}:${toolCallId}`, issuedAt: Date.now(),
             ...(origin.trace ? { traceId: origin.trace.traceId, spanId: origin.trace.spanId, boundary: 'cli.invoke' } : {}) });
+          if (definition.name === 'pi.read' && requestId === origin.requestId) {
+            const data = result as { content: { type: string; text?: string }[] };
+            const section = data.content.filter(part => part.type === 'text').map(part => part.text).join('\n').slice(0, 24000);
+            if (section && !origin.fileTexts?.includes(section)) origin.fileTexts?.push(section);
+          }
           const child = this.saved.children.find(row => row.id === requestId);
           if (child && result && typeof result === 'object' && 'status' in result) {
             const task = result as { id?: unknown; taskId?: unknown };
@@ -354,7 +368,7 @@ export class PiConversation {
           if (result && typeof result === 'object' && 'content' in result && Array.isArray(result.content)) return result as Awaited<ReturnType<AgentTool['execute']>>;
           return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
         } catch (error) {
-          if (this.current?.requestId === origin.requestId) this.toolContext.push({ command: definition.name, error: String(error) });
+          if (this.current?.requestId === origin.requestId && !definition.omitFromEpisode) this.toolContext.push({ command: definition.name, error: String(error) });
           throw error;
         }
         finally {
@@ -381,6 +395,7 @@ export class PiConversation {
       if (this.disposed) return;
       row.status = 'failed'; row.text = `${String(error)}\n已执行的工具结果（数据）：${JSON.stringify(child.state.messages.filter(message => message.role === 'toolResult')).slice(0, 16000)}`;
     } finally {
+      if (row.text) row.text = withoutFileNames(row.text, origin.filePaths ?? []);
       this.children.delete(row.id);
       if (!this.disposed) {
         const journal = await origin.openSession(origin.sessionScope).catch(() => null);
@@ -402,7 +417,7 @@ export class PiConversation {
     try {
       for (const [id, { message, origin }] of [...this.pending]) {
         try {
-          const result = await this.run({ ...origin, requestId: `child:${id}`, text: '', images: undefined, settlement: message });
+          const result = await this.run({ ...origin, requestId: `child:${id}`, text: '', fileTexts: [], images: undefined, settlement: message });
           await origin.channelReady;
           if (result.text) await origin.deliver(id, result.text, origin);
           this.pending.delete(id);

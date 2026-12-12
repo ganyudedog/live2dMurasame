@@ -3,7 +3,7 @@ export const commands = [{
   skill: 'web',
   omitFromEpisode: true,
   description: '搜索实时网页，返回标题、链接、摘要和发布时间。',
-  instructions: '用户问到对话和记忆中没有的实时事实时，把问题改写成简短检索词并调用 web.search。根据命中结果给出标题、链接及摘要支持的回答。空结果或错误时如实说明未查到。',
+  instructions: '派工需要实时事实时，把任务改写成简短检索词并调用 web.search。结果只留在工具返回值里，包含标题、链接、摘要和发布时间。空结果或错误时如实返回未查到，不要编造，也不要写成对用户的回复。',
   parameters: {
     type: 'object', additionalProperties: false, required: ['query'],
     properties: {

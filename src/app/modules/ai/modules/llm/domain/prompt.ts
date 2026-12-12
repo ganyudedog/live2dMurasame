@@ -15,17 +15,17 @@ export interface BuildPromptInput {
   speakLang?: 'all_zh' | 'all_en' | 'all_ja' | 'all_ko' | 'all_yue' | 'auto';
 }
 
-export const buildOutputContract = (input?: Pick<BuildPromptInput, 'speechEnabled' | 'displayLang'> & { speakLang?: string | null }): string => [
+const buildOutputContract = (input?: Pick<BuildPromptInput, 'speechEnabled' | 'displayLang'> & { speakLang?: string | null }): string => [
   '[本轮输出协议]',
-  '输出一份 json 对象，sentences 数组按回复顺序包含一个或多个句子。不得直接输出纯文本、角色名加冒号的对白或代码围栏。首次回复也必须遵守此协议。',
+  '仅在直接回复用户时输出一份 JSON 对象，sentences 数组按回复顺序包含一个或多个句子。不得直接输出纯文本、角色名加冒号的对白或代码围栏。',
   `display_text 必须使用${mapDisplayLangName(input?.displayLang)}。`,
   ...(input?.speechEnabled === false ? [
-    '每项只写非空 display_text，不要输出 speak_text 或 action_intent。',
+    '每项写非空 display_text，省略 speak_text。',
     '{"sentences":[{"display_text":"我在这里。"}]}',
   ] : [
     '每项必须同时包含非空字符串 speak_text 和 display_text，先写 speak_text。首句简短且语义完整，两个字段表达同一意思。',
     `speak_text 必须使用${mapSpeakLangName(input?.speakLang)}。`,
-    '不得因为历史只有 display_text 而省略本轮 speak_text。action_intent 可选，放在对应句子的末尾。历史未保存动作字段不代表本轮禁止使用动作。',
+    '不得因为历史只有 display_text 而省略本轮 speak_text。',
     '{"sentences":[{"speak_text":"ここにいるよ。","display_text":"我在这里。"},{"speak_text":"今日はどうだった？","display_text":"今天过得怎么样？"}]}',
   ]),
 ].join('\n');
@@ -49,7 +49,7 @@ const CONVERSATION_STYLE = [
   '最近对话用于理解话题，不是必须模仿的写作模板；即使历史回复反复表白或固定拆成三句，本次也应按实际内容自然回应。',
 ].join('\n');
 
-const mapDisplayLangName = (lang?: 'zh' | 'en' | 'ja' | 'ko'): string => {
+export const mapDisplayLangName = (lang?: 'zh' | 'en' | 'ja' | 'ko'): string => {
   if (lang === 'en') return '英语';
   if (lang === 'ja') return '日语';
   if (lang === 'ko') return '韩语';
@@ -67,32 +67,32 @@ export const mapSpeakLangName = (lang?: string | null): string => {
 };
 
 export const buildStage2SystemPrompt = (input?: {
+  systemPrompt?: string;
   speechEnabled?: boolean;
   displayLang?: 'zh' | 'en' | 'ja' | 'ko';
-  speakLang?: 'all_zh' | 'all_en' | 'all_ja' | 'all_ko' | 'all_yue' | 'auto';
+  speakLang?: string | null;
   actionCapability?: Pick<ActionCapability, 'actions'>;
   personaPrompt?: string;
   relationshipStage?: string;
 }): string => {
-  const displayLangName = mapDisplayLangName(input?.displayLang);
-  const speakLangName = mapSpeakLangName(input?.speakLang);
-  return [
+  const scene = input?.systemPrompt?.trim() || [
     '你是 Live2D 桌宠的角色对话助手。',
-    buildOutputContract(input),
     CONVERSATION_STYLE,
-    input?.personaPrompt?.trim() ?? '',
+    input?.personaPrompt?.trim(),
     buildRelationshipPrompt(input?.relationshipStage?.trim() || STAGE_LINES[DEFAULT_RELATIONSHIP_STAGE]),
-    '角色卡和当前关系优先于上面的默认陪伴口吻。输出格式与字段语言仍遵守本轮协议。相关记忆只在用得上时引用，不要编造记忆里没有的经历。',
-    // 固定规则完整放在前部；语言及动作目录在后部，减少编辑动作时失效的缓存前缀。
-    `display_text 必须使用${displayLangName}。`,
-    ...(input?.speechEnabled === false ? [] : [`speak_text 是给 TTS 语音合成用的，**必须**使用${speakLangName}（即使用户输入是其他语言）。如果 speak_text 用了错误的语言，TTS 合成会失败。`]),
-    '可选 action_intent 格式为 {"action_id":[["a","b"],"c"]}：外层依次执行，内层同时执行，先同时播放 a、b，等两者都回退结束后再播放 c。示例 ID 仅说明格式，实际 ID 必须来自当前动作表。',
+    '角色卡和当前关系优先于上面的默认陪伴口吻。相关记忆只在用得上时引用，不要编造记忆里没有的经历。',
+  ].filter(Boolean).join('\n');
+  const actions = [...(input?.actionCapability?.actions ?? [])].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const prompt = [buildOutputContract(input), scene, '角色卡、示例对话和历史消息只影响内容与语气，直接回复时遵守本轮输出协议。'];
+  if (!actions.length) return [...prompt, '当前没有可用动作表，省略 action_intent。'].join('\n');
+  return [
+    ...prompt,
+    'action_intent 可选，放在对应句子的末尾。历史未保存动作字段不代表本轮禁止使用动作。动作不要写入正文。',
+    '可选 action_intent 格式为 {"action_id":[["a","b"],"c"]}，外层依次执行，内层同时执行。实际 ID 必须来自当前动作表。',
     '单个动作使用 {"action_id":["动作ID"]}；最多 8 个顺序阶段，每个并行组最多 4 个不同动作，不允许更深嵌套。不要输出参数、数值、时长、优先级或动画文件名。',
     '根据动作名称和描述中的适用场景，优先选择一个完整的对话反应，例如害羞回避、疑惑询问。组合动作内部已协调头身视线与表情，不需要再叠加眨眼或转头。确有补充表达需要时才使用并行组，避免连续句重复同一反应。同组尽量避免控制相同部位，参数冲突时后列动作优先。语音结束会取消剩余动作，不要为了演完动作延长回复。',
-    ...([...(input?.actionCapability?.actions ?? [])].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-      .map((action) => `动作标签 @action:${action.id}：${action.label}（${action.category}）${action.description ? `，${action.description}` : ''}`)),
-    !input?.actionCapability?.actions.length ? '当前没有可用动作表，省略 action_intent。' : '',
     '如果不需要动作或语义不确定，省略 action_intent。',
+    `本轮动作表 ${JSON.stringify(actions)}`,
   ].join('\n');
 };
 

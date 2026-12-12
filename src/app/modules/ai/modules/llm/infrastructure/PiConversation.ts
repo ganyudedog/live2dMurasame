@@ -1,0 +1,483 @@
+import { Agent, type AgentMessage, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, Message, Model } from '@earendil-works/pi-ai';
+import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
+import type { CommandDefinition, CommandSession, CommandScope } from '../../../../../../../shared/cli/contracts';
+import type { SpanRecord } from '../../../../../../../shared/logging/spanContext.js';
+import type { Stage2LLMConfig } from '../domain/types';
+import { buildRecentConversation } from '../domain/memory/recentConversation';
+import { createSkillAgent, piModel } from '../application/skillLoop';
+import { observation, resultContext, type LoopObservation } from '../domain/loopObservation';
+import { modelParameters, turnImageArgument, skillText, selectSkillCommands, commandToolName } from '../application/skillCommands';
+
+export interface Settlement {
+  role: 'settlement';
+  id: string;
+  childId?: string;
+  toolCallId?: string;
+  taskId?: string;
+  status: 'completed' | 'failed';
+  text: string;
+  timestamp: number;
+}
+declare module '@earendil-works/pi-agent-core' {
+  interface CustomAgentMessages { settlement: Settlement }
+}
+
+export interface PiTurn {
+  requestId: string;
+  text: string;
+  images?: readonly string[];
+  sender?: { id: string; displayName?: string };
+  trace?: { traceId: string; spanId: string };
+  settlement?: Settlement;
+  config: Stage2LLMConfig;
+  persona: string;
+  formatReply?: (messages: string[]) => string;
+  signal?: AbortSignal;
+  channelReady?: Promise<void>;
+  sessionScope?: CommandScope;
+  allowedSkillCommands?: readonly string[];
+  openSession: (scope?: CommandScope) => Promise<CommandSession | null | undefined>;
+  /** A parent-authored follow-up goes directly to the channel's accepted-body path. */
+  deliver: (id: string, text: string, origin: Origin) => Promise<void>;
+  extraChildTools?: AgentTool[];
+}
+
+interface RunResult { text: string; context: string }
+export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope' | 'allowedSkillCommands'>;
+interface ChildRecord { id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
+interface SavedConversation {
+  submitted: Record<string, { status: 'submitted' | 'done'; result?: RunResult; body: string }>;
+  children: ChildRecord[];
+  messages: AgentMessage[];
+}
+const textOf = (message: AgentMessage): string => message.role === 'assistant'
+  ? message.content.filter(part => part.type === 'text').map(part => part.text).join('') : '';
+const spanId = () => crypto.randomUUID().replaceAll('-', '').slice(0, 16);
+const delegationDescription = [
+  '对话和查询命令解决不了的事，交一张派工单。',
+  'task 只写要得到的结果，沿用用户的说法。不写做法，不写命令名，不写插件名。',
+  '一件事一张单。用户要的是几件互不依赖的结果时，同一轮里交多张单。',
+  '每张单立刻返回 childId 和 running。未收到该单的 completed 或 failed 结算前，不声称已经查到或已经做成。',
+  '结算里没有所要的结果，就告诉用户办不到。不用记忆、印象或猜测补上。',
+].join('\n');
+
+type ToolResult = Extract<Message, { role: 'toolResult' }>;
+function dispatchReceipt(message: ToolResult): Record<string, unknown> | undefined {
+  if (message.toolName !== 'delegate_skill') return undefined;
+  const text = message.content.filter(part => part.type === 'text').map(part => part.text).join('');
+  try {
+    const receipt: unknown = JSON.parse(text);
+    return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt as Record<string, unknown> : undefined;
+  } catch { return undefined; }
+}
+
+function findDispatchResult(messages: AgentMessage[], settlement: Settlement): ToolResult | undefined {
+  const matches = messages.filter((message): message is ToolResult => {
+    if (message.role !== 'toolResult') return false;
+    const receipt = dispatchReceipt(message);
+    return Boolean(receipt && (settlement.toolCallId ? message.toolCallId === settlement.toolCallId
+      : settlement.childId && receipt.childId === settlement.childId)
+      && (!settlement.childId || receipt.childId === settlement.childId));
+  });
+  if (matches.length !== 1) return undefined;
+  const result = matches[0];
+  const calls = messages.flatMap(message => message.role === 'assistant'
+    ? message.content.filter(part => part.type === 'toolCall' && part.id === result.toolCallId && part.name === 'delegate_skill') : []);
+  return calls.length === 1 ? result : undefined;
+}
+
+/** Project terminal updates into the original dispatch result without changing the stored transcript. */
+export const convertPiMessages = (messages: AgentMessage[]): Message[] => {
+  const updates = new Map<string, Map<string, Settlement>>();
+  const linked = new Set<Settlement>();
+  for (const message of messages) {
+    if (message.role !== 'settlement') continue;
+    const target = findDispatchResult(messages, message);
+    if (!target) continue;
+    const settlements = updates.get(target.toolCallId) ?? new Map<string, Settlement>();
+    settlements.set(message.id, message);
+    updates.set(target.toolCallId, settlements);
+    linked.add(message);
+  }
+  return messages.flatMap((message): Message[] => {
+    if (message.role === 'settlement') {
+      if (linked.has(message) || (message.childId && !message.taskId)) return [];
+      // A restored external report can predate this parent transcript. Preserve its provenance as host data.
+      return [{ role: 'user', timestamp: message.timestamp, content: JSON.stringify({
+        source: 'host.task-result', reportId: message.id, childId: message.childId, taskId: message.taskId,
+        status: message.status, detail: message.text,
+      }) }];
+    }
+    if (message.role === 'toolResult') {
+      const settlements = [...(updates.get(message.toolCallId)?.values() ?? [])];
+      const latest = settlements.filter(item => item.taskId).at(-1) ?? settlements.at(-1);
+      if (latest) {
+        const receipt = dispatchReceipt(message)!;
+        return [{ ...message, isError: latest.status === 'failed', content: [{ type: 'text', text: JSON.stringify({
+          ...receipt, initialReceipt: receipt, status: latest.status,
+          settlements: settlements.map(({ id, childId, taskId, status, text, timestamp }) => ({ id, childId, taskId, status, detail: text, timestamp })),
+        }) }] }];
+      }
+    }
+    if (['system', 'user', 'assistant', 'toolResult'].includes(message.role)) return [message as Message];
+    return [];
+  });
+};
+
+/** One instance owns exactly one channel conversation and its independent children. */
+export class PiConversation {
+  readonly agent: Agent;
+  private readonly children = new Map<string, Agent>();
+  private readonly key: string;
+  private readonly saved: SavedConversation = { submitted: {}, children: [], messages: [] };
+  private readonly stream: StreamFn;
+  private current?: PiTurn;
+  private output: string[] = [];
+  private toolContext: LoopObservation[] = [];
+  private turnStart?: { at: number; id: string; origin: PiTurn };
+  private readonly pending = new Map<string, { message: Settlement; origin: PiTurn }>();
+  private flushing = false;
+  private disposed = false;
+  private timer?: ReturnType<typeof setTimeout>;
+  private operation: Promise<RunResult> | undefined;
+
+  constructor(key: string, stream?: StreamFn) {
+    this.key = key;
+    this.stream = stream ?? ((model, context, options) => streamCompletions(model as Model<'openai-completions'>, context, options));
+    this.agent = new Agent({ getApiKey: () => this.current?.config.apiKey, streamFn: (model, context, options) => this.configuredStream(this.current!)(model, context, options), convertToLlm: convertPiMessages,
+      initialState: { messages: [] } });
+    this.observeTools(this.agent, () => this.current);
+    this.agent.subscribe(async event => {
+      const origin = this.current;
+      if (!origin) return;
+      if (event.type === 'turn_start') this.turnStart = { at: Date.now(), id: spanId(), origin };
+      if (event.type === 'turn_end') {
+        const text = textOf(event.message);
+        if (text && event.message.role === 'assistant' && !event.message.content.some(part => part.type === 'toolCall')) {
+          this.output.push(text);
+        }
+        const start = this.turnStart;
+        if (start) await this.trace(start.origin, 'agent.parent', start.id, start.at,
+          event.message.role === 'assistant' && ['error', 'aborted'].includes(event.message.stopReason),
+          { toolCalls: event.message.role === 'assistant' ? JSON.stringify(event.message.content.filter(part => part.type === 'toolCall').map(part => ({ id: part.id, name: part.name }))) : '[]', responseLength: String(text.length) });
+      }
+      if (event.type === 'message_end') {
+        if (event.message.role === 'settlement' && event.message.childId && !event.message.taskId) {
+          const message = event.message;
+          if (!findDispatchResult(this.agent.state.messages, message)) throw new Error('子任务结算缺少对应的派工工具结果');
+          const child = this.saved.children.find(row => row.id === message.id);
+          if (child) child.consumedBy = origin.requestId;
+          if (!this.saved.messages.some(item => item.role === 'settlement' && item.id === message.id)) this.saved.messages.push(message);
+          this.pending.delete(event.message.childId);
+        }
+        if (event.message.role === 'toolResult' && event.message.toolName === 'delegate_skill') {
+          this.captureDispatches(this.agent.state.messages);
+        }
+      }
+    });
+  }
+
+  async run(turn: PiTurn): Promise<RunResult> {
+    while (this.operation) {
+      try { await this.operation; } catch { /* Preserve the previous failure for its caller. */ }
+    }
+    const operation = this.runOnce(turn);
+    this.operation = operation;
+    try { return await operation; }
+    finally {
+      this.operation = undefined;
+      if (this.pending.size) queueMicrotask(() => void this.flush());
+    }
+  }
+
+  private async runOnce(turn: PiTurn): Promise<RunResult> {
+    if (this.disposed) throw new Error('父 agent 已关闭');
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([turn.text, turn.settlement, turn.images, turn.sender])));
+    const body = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    const settledChild = turn.settlement?.childId ? this.saved.children.find(row => row.id === turn.settlement!.childId) : undefined;
+    if (!turn.settlement?.taskId && settledChild?.consumedBy && settledChild.consumedBy !== turn.requestId) return { text: '', context: '' };
+    if (turn.settlement?.taskId && !turn.settlement.toolCallId) {
+      const taskId = turn.settlement.taskId;
+      const candidates = this.saved.children.filter(row => row.taskIds?.includes(taskId));
+      const child = turn.settlement.childId ? this.saved.children.find(row => row.id === turn.settlement!.childId)
+        : candidates.length === 1 ? candidates[0] : undefined;
+      if (child) turn = { ...turn, settlement: { ...turn.settlement, toolCallId: child.toolCallId, childId: child.id } };
+    }
+    if (turn.settlement?.childId && !findDispatchResult(this.saved.messages, turn.settlement) && !turn.settlement.taskId) {
+      throw new Error('子任务结算缺少对应的派工工具结果');
+    }
+    const previous = this.saved.submitted[turn.requestId];
+    if (previous && previous.body !== body) throw new Error('同一 requestId 的消息内容发生变化');
+    if (previous?.result) return previous.result;
+    if (previous && !turn.settlement) throw new Error('此请求已经提交，原回合尚未完成，不能重复执行');
+    const resumeSettlement = Boolean(previous && turn.settlement && this.agent.state.messages.some(message => message.role === 'settlement' && message.id === turn.settlement!.id));
+    if (resumeSettlement) {
+      const completedCalls = new Set(this.agent.state.messages.flatMap(message => message.role === 'toolResult' ? [message.toolCallId] : []));
+      const unconfirmed = this.agent.state.messages.some(message => message.role === 'assistant' && message.content.some(part => part.type === 'toolCall' && !completedCalls.has(part.id)));
+      if (unconfirmed) throw new Error('结算回合仍有结果未确认的工具调用');
+    }
+    await this.agent.waitForIdle();
+    turn.signal?.throwIfAborted();
+    let session = await turn.openSession(turn.sessionScope);
+    while (!session) {
+      turn.signal?.throwIfAborted();
+      if (this.disposed) throw new Error('父 agent 已关闭');
+      await new Promise(resolve => setTimeout(resolve, 250));
+      session = await turn.openSession(turn.sessionScope);
+    }
+    let catalog: CommandDefinition[];
+    let recent: AgentMessage[] = [];
+    try {
+      catalog = await session.invoke({ command: 'commands.list', args: {}, invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as CommandDefinition[];
+      if (session.claim && !turn.settlement) {
+        const claim = await session.claim(turn.requestId, turn.text);
+        if (claim.cached) {
+          const result = claim.cached as RunResult;
+          if (typeof result.text !== 'string' || typeof result.context !== 'string') throw new Error('旧请求已执行，无法重新生成');
+          this.saved.submitted[turn.requestId] = { status: 'done', result, body };
+          return result;
+        }
+      }
+      if (catalog.some(item => item.name === 'memory.history' && item.audience === 'core')) {
+        const history = await session.invoke({ command: 'memory.history', args: {}, requestId: turn.requestId,
+          invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as { turns?: PetMemoryTurn[] };
+        const { historyMessages } = buildRecentConversation(history?.turns ?? []);
+        const model = piModel(turn.config);
+        recent = historyMessages.map(({ role, content }): AgentMessage => role === 'user'
+          ? { role, content, timestamp: 0 }
+          : { role: 'assistant', content: [{ type: 'text', text: content }], timestamp: 0, stopReason: 'stop',
+            api: model.api, provider: model.provider, model: model.id,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+      }
+    }
+    finally { await session.close(); }
+    turn.signal?.throwIfAborted();
+    this.current = turn; this.output = []; this.toolContext = [];
+    for (const row of this.saved.children) {
+      if (row.status !== 'running' && (!row.consumedBy || row.consumedBy === `child:${row.id}`) && !row.delivered && row.origin) {
+        this.pending.set(row.id, { message: { role: 'settlement', id: row.id, childId: row.id, toolCallId: row.toolCallId,
+          status: row.status, text: row.text ?? '', timestamp: row.settledAt ?? 0 }, origin: { ...turn, ...row.origin, signal: undefined } });
+      }
+    }
+    this.agent.state.model = piModel(turn.config);
+    if (!resumeSettlement) {
+      this.agent.state.messages = [
+        { role: 'system', content: turn.persona, timestamp: Date.now() },
+        ...recent,
+        ...(turn.settlement ? this.dispatchContext(turn.settlement) : []),
+      ];
+    }
+    this.agent.state.tools = this.parentTools(catalog, turn);
+    this.saved.submitted[turn.requestId] = { status: 'submitted', body };
+    const abort = () => this.agent.abort();
+    turn.signal?.addEventListener('abort', abort, { once: true });
+    try {
+      if (resumeSettlement) {
+        await this.agent.prompt([]);
+      } else if (turn.settlement) {
+        await this.agent.prompt(turn.settlement);
+      } else {
+        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, conversationId: turn.sessionScope?.conversationId ?? this.key, sender: turn.sender, trace: turn.trace })}\n\n${turn.text}` }, ...(turn.images ?? []).map(url => ({
+          type: 'image' as const, mimeType: url.slice(5, url.indexOf(';')), data: url.slice(url.indexOf(',') + 1),
+        }))];
+        await this.agent.prompt({ role: 'user', content, timestamp: Date.now(),
+          requestId: turn.requestId, sender: turn.sender, trace: turn.trace } as AgentMessage);
+      }
+    } finally { turn.signal?.removeEventListener('abort', abort); }
+    const error = this.agent.state.errorMessage;
+    if (error) throw new Error(error);
+    const result = { text: turn.formatReply?.(this.output) ?? this.output.join('\n').trim(), context: resultContext(this.toolContext) };
+    if (!result.text) throw new Error('父 agent 本轮没有正文');
+    this.saved.submitted[turn.requestId] = { status: 'done', result, body };
+    const journal = await turn.openSession(turn.sessionScope).catch(() => null);
+    try { await journal?.finish?.(turn.requestId, result); }
+    catch { /* Retain the completed result for retries in this session. */ }
+    finally { await journal?.close().catch(() => {}); }
+    return result;
+  }
+
+  private parentTools(catalog: CommandDefinition[], origin: PiTurn): AgentTool[] {
+    const tools = catalog.filter(item => item.audience === 'core' && item.skill !== 'management')
+      .map(item => this.commandTool(item, origin, origin.requestId));
+    const skills = selectSkillCommands(catalog, origin.allowedSkillCommands);
+    if (skills.length || origin.extraChildTools?.length) tools.push({
+      name: 'delegate_skill', label: 'delegate_skill', description: delegationDescription,
+      parameters: { type: 'object', properties: { task: { type: 'string', minLength: 1, description: '只写要得到的结果，沿用用户的说法。' }, taskId: { type: 'string', description: '续接任务时使用任务查询返回的精确 id' } }, required: ['task'], additionalProperties: false },
+      execute: async (toolCallId, args) => {
+        const { task, taskId } = args as { task: string; taskId?: string };
+        const id = crypto.randomUUID();
+        const child = createSkillAgent(origin.config,
+          [...skills.map(item => this.commandTool(item, origin, id, taskId)), ...(origin.extraChildTools ?? [])],
+          this.configuredStream(origin), [...new Set(skills.map(item => skillText(item.skill, skills))), taskId ? `续接任务 id 为 ${taskId}。` : '']);
+        this.observeTools(child, () => origin);
+        let childTurn: { at: number; id: string } | undefined;
+        child.subscribe(async event => {
+          if (event.type === 'turn_start') childTurn = { at: Date.now(), id: spanId() };
+          if (event.type === 'turn_end' && childTurn) await this.trace(origin, 'agent.child', childTurn.id, childTurn.at,
+            event.message.role === 'assistant' && ['error', 'aborted'].includes(event.message.stopReason),
+            { childId: id, responseLength: String(textOf(event.message).length) });
+        });
+        this.children.set(id, child);
+        const { requestId, sender, trace, sessionScope, allowedSkillCommands } = origin;
+        const row: ChildRecord = { id, toolCallId, status: 'running', origin: { requestId, sender, trace, sessionScope, allowedSkillCommands } };
+        this.saved.children.push(row);
+        queueMicrotask(() => { void this.runChild(child, row, task, origin); });
+        return { content: [{ type: 'text', text: JSON.stringify({ childId: id, status: 'running' }) }], details: { childId: id } };
+      },
+    });
+    return tools;
+  }
+
+  private commandTool(definition: CommandDefinition, origin: PiTurn, requestId: string, taskId?: string): AgentTool {
+    return { name: commandToolName(definition.name),
+      label: definition.name, description: definition.description, parameters: modelParameters(definition), executionMode: definition.executionMode,
+      execute: async (toolCallId, args) => {
+        const session = await origin.openSession(origin.sessionScope);
+        if (!session) throw new Error('执行会话未就绪');
+        try {
+          const input = { ...args as Record<string, unknown> };
+          const imageArgument = turnImageArgument(definition);
+          if (imageArgument && origin.images?.length) input[imageArgument] = origin.images;
+          if (taskId && definition.taskIdArgument) input[definition.taskIdArgument] = taskId;
+          const result = await session.invoke({ command: definition.name, args: input,
+            requestId, originRequestId: origin.requestId, invocationId: `${requestId}:${toolCallId}`, issuedAt: Date.now(),
+            ...(origin.trace ? { traceId: origin.trace.traceId, spanId: origin.trace.spanId, boundary: 'cli.invoke' } : {}) });
+          const child = this.saved.children.find(row => row.id === requestId);
+          if (child && result && typeof result === 'object' && 'status' in result) {
+            const task = result as { id?: unknown; taskId?: unknown };
+            const id = task.taskId ?? task.id;
+            if (typeof id === 'string') child.taskIds = [...new Set([...(child.taskIds ?? []), id])];
+          }
+          if (this.current?.requestId === origin.requestId) this.toolContext.push({ command: definition.name, omitFromEpisode: definition.omitFromEpisode, result: observation(result) });
+          if (result && typeof result === 'object' && 'content' in result && Array.isArray(result.content)) return result as Awaited<ReturnType<AgentTool['execute']>>;
+          return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
+        } catch (error) {
+          if (this.current?.requestId === origin.requestId) this.toolContext.push({ command: definition.name, error: String(error) });
+          throw error;
+        }
+        finally {
+          await session.close();
+        }
+      },
+    };
+  }
+
+  private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn): Promise<void> {
+    try {
+      const journal = await origin.openSession(origin.sessionScope);
+      if (!journal) throw new Error('子 agent 执行会话尚未就绪');
+      try {
+        const claim = await journal.claim?.(row.id, task);
+        if (claim?.cached) throw new Error('子 agent 标识已经执行过');
+      } finally { await journal.close(); }
+      await child.prompt(task);
+      if (this.disposed) return;
+      if (child.state.errorMessage) throw new Error(child.state.errorMessage);
+      const last = [...child.state.messages].reverse().find(message => message.role === 'assistant') as AssistantMessage | undefined;
+      row.status = 'completed'; row.text = last ? textOf(last) : '';
+    } catch (error) {
+      if (this.disposed) return;
+      row.status = 'failed'; row.text = `${String(error)}\n已执行的工具结果（数据）：${JSON.stringify(child.state.messages.filter(message => message.role === 'toolResult')).slice(0, 16000)}`;
+    } finally {
+      this.children.delete(row.id);
+      if (!this.disposed) {
+        const journal = await origin.openSession(origin.sessionScope).catch(() => null);
+        try { await journal?.finish?.(row.id, { text: row.text, ...(row.status === 'failed' ? { error: row.text } : {}) }); }
+        catch { /* Retain the child settlement even if journal finalization fails. */ }
+        finally { await journal?.close(); }
+      }
+    }
+    row.settledAt = Date.now();
+    const message: Settlement = { role: 'settlement', id: row.id, childId: row.id, toolCallId: row.toolCallId, status: row.status, text: row.text ?? '', timestamp: row.settledAt };
+    this.pending.set(row.id, { message, origin: { ...origin, signal: undefined } });
+    if (this.agent.state.isStreaming && findDispatchResult(this.agent.state.messages, message)) { this.agent.steer(message); return; }
+    void this.flush();
+  }
+
+  private async flush(): Promise<void> {
+    if (this.flushing || this.disposed) return;
+    this.flushing = true;
+    try {
+      for (const [id, { message, origin }] of [...this.pending]) {
+        try {
+          const result = await this.run({ ...origin, requestId: `child:${id}`, text: '', images: undefined, settlement: message });
+          await origin.channelReady;
+          if (result.text) await origin.deliver(id, result.text, origin);
+          this.pending.delete(id);
+          const row = this.saved.children.find(child => child.id === id);
+          if (row) row.delivered = true;
+        } catch {
+          this.pending.set(id, { message, origin });
+        }
+      }
+    } finally {
+      this.flushing = false;
+      if (this.pending.size && !this.disposed) this.timer = setTimeout(() => void this.flush(), 5000);
+    }
+  }
+
+  private observeTools(agent: Agent, getOrigin: () => PiTurn | undefined): void {
+    const active = new Map<string, { id: string; at: number; origin: PiTurn }>();
+    agent.subscribe(async event => {
+      const origin = getOrigin();
+      if (event.type === 'tool_execution_start' && origin) {
+        active.set(event.toolCallId, { id: spanId(), at: Date.now(), origin });
+      }
+      if (event.type === 'tool_execution_end') {
+        const start = active.get(event.toolCallId);
+        active.delete(event.toolCallId);
+        if (start) await this.trace(start.origin, 'agent.tool', start.id, start.at, event.isError,
+          { toolCallId: event.toolCallId, command: agent.state.tools.find(tool => tool.name === event.toolName)?.label ?? event.toolName });
+      }
+    });
+  }
+
+  private async trace(origin: PiTurn, name: SpanRecord['name'], id: string, startedAt: number, failed: boolean,
+    attributes: Record<string, string> = {}, session?: CommandSession): Promise<void> {
+    if (!origin.trace) return;
+    let owned: CommandSession | null | undefined;
+    try {
+      owned = session ? undefined : await origin.openSession(origin.sessionScope);
+      await (session ?? owned)?.recordSpan?.({ ...origin.trace, spanId: id, parentSpanId: origin.trace.spanId, name,
+        startedAt, endedAt: Date.now(), status: failed ? 'error' : 'ok', attributes: { requestId: origin.requestId, ...attributes } });
+    } catch { /* Export failure does not alter delivery or execution state. */ }
+    finally { await owned?.close().catch(() => {}); }
+  }
+
+  private configuredStream(origin: PiTurn): StreamFn {
+    return (model, context, options) => this.stream(model, context, {
+      ...options, temperature: origin.config.temperature,
+      ...(origin.config.reasoningEffort ? { reasoningEffort: origin.config.reasoningEffort } : {}),
+      signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), AbortSignal.timeout(origin.config.timeoutMs ?? 120000)]),
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true; clearTimeout(this.timer); this.agent.abort();
+    for (const child of this.children.values()) child.abort();
+  }
+  private dispatchContext(settlement: Settlement) {
+    const child = this.saved.children.find(row => row.id === settlement.childId);
+    if (!child) return [];
+    const siblings = this.saved.children.filter(row => row.origin?.requestId === child.origin?.requestId);
+    const ids = new Set(siblings.map(row => row.id));
+    const calls = new Set(this.saved.messages.flatMap(item => item.role === 'toolResult' && ids.has(String(dispatchReceipt(item)?.childId)) ? [item.toolCallId] : []));
+    return this.saved.messages.filter(item => {
+      if (item.role === 'toolResult') return calls.has(item.toolCallId);
+      if (item.role === 'assistant') return item.content.some(part => part.type === 'toolCall' && calls.has(part.id));
+      return item.role === 'settlement' && ids.has(item.id) && item.id !== settlement.id;
+    });
+  }
+  private captureDispatches(messages: AgentMessage[]) {
+    for (const result of messages) {
+      if (result.role !== 'toolResult' || !dispatchReceipt(result) || this.saved.messages.includes(result)) continue;
+      const source = messages.find(message => message.role === 'assistant' && message.content.some(part =>
+        part.type === 'toolCall' && part.name === 'delegate_skill' && part.id === result.toolCallId));
+      if (source?.role !== 'assistant') continue;
+      const content = source.content.filter(part => part.type === 'toolCall' && part.id === result.toolCallId);
+      this.saved.messages.push({ ...source, content }, result);
+    }
+  }
+}

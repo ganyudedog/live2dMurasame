@@ -3,7 +3,7 @@ import type { Observations } from './observations';
 export default {
   prompts: ['{{caseName}}'],
   providers: ['file://./provider.ts'],
-  tests: ['conversation', 'channel', 'cli', 'reminder'].map((caseName) => ({
+  tests: ['conversation', 'channel', 'cli', 'reminder', 'task-report'].map((caseName) => ({
     description: caseName,
     vars: { caseName },
     assert: [

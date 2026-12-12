@@ -5,6 +5,7 @@ import type { CommandClaim } from '../../../../shared/cli/contracts.js';
 import { isBoundaryTrace } from '../../../../shared/logging/boundaryTrace.js';
 import { createSpanId, isSpanContext } from '../../../../shared/logging/spanContext.js';
 import type { BackendLogService } from '../../logging/BackendLogService.js';
+import { canonicalCommandSource, commandSourceIdentities } from '../../../../shared/cli/sourceIdentity.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { CallStore } from '../infrastructure/CallStore.js';
@@ -14,6 +15,7 @@ const envelope = z.object({
   invocationId: z.string().min(1).max(240),
   issuedAt: z.number().finite(),
   requestId: z.string().max(200).optional(),
+  originRequestId: z.string().max(200).optional(),
   command: z.string().max(100),
   args: z.record(z.string(), z.unknown()),
   traceId: z.string().min(1).max(200).optional(),
@@ -22,6 +24,7 @@ const envelope = z.object({
 }).strict();
 
 interface StoredCommand {
+  audience: CommandCatalogEntry['audience'];
   schema: { parse: (input: unknown) => unknown };
   description: string;
   skill: CommandSkill;
@@ -29,6 +32,8 @@ interface StoredCommand {
   omitFromEpisode?: boolean;
   journalExcludedArgs?: readonly string[];
   turnImageArgument?: string;
+  taskIdArgument?: string;
+  executionMode?: 'parallel' | 'sequential';
   localOnly: boolean;
   toJsonSchema: () => Record<string, unknown>;
   execute: (args: unknown, context: CommandContext, invocationId: string) => unknown | Promise<unknown>;
@@ -51,7 +56,7 @@ const jsonSchemaOf = (schema: { parse: (input: unknown) => unknown }): Record<st
 /**
  * Command registration, authorization, runtime validation, and idempotent dispatch.
  */
-const COMMAND_NAME = /^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$/;
+const COMMAND_NAME = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/;
 const COMMAND_SKILL = /^[a-z][a-z0-9-]{0,32}$/;
 const COMMAND_OWNER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,80}$/;
 
@@ -76,6 +81,8 @@ export class CliService {
     if (this.commands.has(name)) throw new Error(`Duplicate command: ${name}`);
     const instructions = definition.instructions?.trim();
     this.commands.set(name, {
+      audience: definition.audience ?? 'skill',
+      executionMode: definition.executionMode,
       schema: definition.schema,
       description: definition.description,
       skill: definition.skill,
@@ -83,6 +90,7 @@ export class CliService {
       ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
       ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: [...definition.journalExcludedArgs] } : {}),
       ...(definition.turnImageArgument ? { turnImageArgument: definition.turnImageArgument } : {}),
+      ...(definition.taskIdArgument ? { taskIdArgument: definition.taskIdArgument } : {}),
       localOnly: definition.localOnly ?? false,
       toJsonSchema: () => definition.parameters ?? jsonSchemaOf(definition.schema),
       execute: (args, context, invocationId) => definition.execute(definition.schema.parse(args), context, invocationId),
@@ -109,8 +117,20 @@ export class CliService {
     };
   }
 
+  recordAgentSpan(input: unknown): void {
+    const span = z.object({
+      traceId: z.string().regex(/^[0-9a-f]{32}$/), spanId: z.string().regex(/^[0-9a-f]{16}$/),
+      parentSpanId: z.string().regex(/^[0-9a-f]{16}$/),
+      name: z.enum(['agent.parent', 'agent.child', 'agent.tool']),
+      startedAt: z.number().finite(), endedAt: z.number().finite(), status: z.enum(['ok', 'error']),
+      attributes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+    }).strict().parse(input);
+    if (span.endedAt < span.startedAt) throw new Error('Invalid span interval');
+    this.log?.recordSpan?.(span);
+  }
+
   isAvailable(context: CommandContext): boolean {
-    return context.local || (this.grants?.read() ?? []).includes(context.source);
+    return context.local || (this.grants?.read() ?? []).some(source => canonicalCommandSource(source) === canonicalCommandSource(context.source));
   }
 
   authorize(context: CommandContext): void {
@@ -121,11 +141,12 @@ export class CliService {
 
   workflowKey(context: CommandContext, requestId: unknown): string {
     const id = z.string().min(1).max(200).parse(requestId);
-    return `workflow:${createHash('sha256').update(JSON.stringify([context.source, context.conversationId, context.senderId ?? '', id])).digest('hex')}`;
+    const keys = commandSourceIdentities(context.source).map(source =>
+      `workflow:${createHash('sha256').update(JSON.stringify([source, context.conversationId, context.senderId ?? '', id])).digest('hex')}`);
+    return keys.find(key => this.store.data.calls[key]) ?? keys[0];
   }
 
   claim(context: CommandContext, requestId: unknown, text: unknown): CommandClaim {
-    this.authorize(context);
     const body = z.string().max(50000).parse(text);
     const key = this.workflowKey(context, requestId);
     const legacyKey = `workflow:${createHash('sha256').update(`${context.owner}\0${String(requestId)}`).digest('hex')}`;
@@ -143,7 +164,6 @@ export class CliService {
   }
 
   finish(context: CommandContext, requestId: unknown, result: unknown): void {
-    this.authorize(context);
     const loopError = isRecord(result) && result.error !== undefined ? z.string().max(4000).parse(result.error) : undefined;
     if (JSON.stringify(result).length > 50000) throw new Error('Workflow result too large');
     const record = this.store.data.calls[this.workflowKey(context, requestId)];
@@ -155,7 +175,6 @@ export class CliService {
   }
 
   reply(context: CommandContext, requestId: unknown, text: unknown): void {
-    this.authorize(context);
     this.conversations?.reply(context, requestId, text);
   }
 
@@ -165,9 +184,12 @@ export class CliService {
   }
 
   list(context: CommandContext): CommandCatalogEntry[] {
-    this.authorize(context);
-    return [...this.commands].filter(([, definition]) => context.local || !definition.localOnly).map(([name, definition]) => ({
+    const granted = this.isAvailable(context);
+    return [...this.commands].filter(([, definition]) => (context.local || !definition.localOnly)
+      && (granted || definition.audience === 'core')).map(([name, definition]) => ({
       name,
+      audience: definition.audience,
+      executionMode: definition.executionMode,
       description: definition.description,
       skill: definition.skill,
       parameters: definition.toJsonSchema(),
@@ -175,6 +197,7 @@ export class CliService {
       ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
       ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: definition.journalExcludedArgs } : {}),
       ...(definition.turnImageArgument ? { turnImageArgument: definition.turnImageArgument } : {}),
+      ...(definition.taskIdArgument ? { taskIdArgument: definition.taskIdArgument } : {}),
     }));
   }
 
@@ -182,15 +205,20 @@ export class CliService {
     const request = envelope.parse(input);
     const carried = { traceId: request.traceId, boundary: request.boundary };
     if (isBoundaryTrace(carried)) this.log?.lineage(carried.traceId, carried.boundary, 'cli.execute');
-    this.authorize(context);
     if (request.command === 'commands.list') return this.list(context);
     const definition = this.commands.get(request.command);
     if (!definition || (definition.localOnly && !context.local)) throw new Error('Command unavailable');
+    if (definition.audience !== 'core') this.authorize(context);
     const args = definition.schema.parse(request.args);
     if (Date.now() - request.issuedAt > 86400000 || request.issuedAt > Date.now() + 60000) {
       throw new Error('Invocation expired; explicitly submit a new request');
     }
-    const key = createHash('sha256').update(JSON.stringify([context.owner, context.source, context.conversationId, context.senderId ?? '', request.invocationId])).digest('hex');
+    const keys = commandSourceIdentities(context.source).map(source => {
+      const boundOwner = JSON.stringify([context.source, context.conversationId, context.senderId ?? '']);
+      const owner = context.owner === boundOwner ? JSON.stringify([source, context.conversationId, context.senderId ?? '']) : context.owner;
+      return createHash('sha256').update(JSON.stringify([owner, source, context.conversationId, context.senderId ?? '', request.invocationId])).digest('hex');
+    });
+    const key = keys.find(candidate => this.store.data.calls[candidate]) ?? keys[0];
     const legacyKey = createHash('sha256').update(`${context.owner}\0${request.invocationId}`).digest('hex');
     if (this.store.data.calls[legacyKey]) throw new Error('Legacy invocation has no conversation scope; inspect state before submitting a new invocation');
     const hash = createHash('sha256').update(JSON.stringify(canonical([request.command, args]))).digest('hex');
@@ -212,19 +240,25 @@ export class CliService {
     const carriedSpan = { traceId: request.traceId, spanId: request.spanId };
     const parent = isSpanContext(carriedSpan) ? carriedSpan : undefined;
     const pluginId = parent ? this.owners.get(request.command) : undefined;
-    const spanId = parent && pluginId ? createSpanId() : undefined;
+    const spanId = parent ? createSpanId() : undefined;
+    const pluginSpanId = parent && pluginId ? createSpanId() : undefined;
     const startedAt = Date.now();
     const traced = {
       ...context,
       requestId: request.requestId ?? request.invocationId,
-      ...(parent && spanId ? { trace: { traceId: parent.traceId, spanId } } : {}),
+      originRequestId: request.originRequestId,
+      ...(parent && spanId ? { trace: { traceId: parent.traceId, spanId: pluginSpanId ?? spanId } } : {}),
     };
     const finishSpan = (status: 'ok' | 'error') => {
-      if (!parent || !spanId || !pluginId) return;
+      if (!parent || !spanId) return;
       this.log?.recordSpan?.({
-        traceId: parent.traceId, spanId, parentSpanId: parent.spanId, name: 'plugin.command',
+        traceId: parent.traceId, spanId, parentSpanId: parent.spanId, name: 'cli.invoke',
         startedAt, endedAt: Date.now(), status,
-        attributes: { command: request.command, pluginId },
+        attributes: { command: request.command, ...(pluginId ? { pluginId } : {}) },
+      });
+      if (pluginSpanId && pluginId) this.log?.recordSpan?.({
+        traceId: parent.traceId, spanId: pluginSpanId, parentSpanId: spanId, name: 'plugin.command',
+        startedAt, endedAt: Date.now(), status, attributes: { command: request.command, pluginId },
       });
     };
     if (request.requestId) this.conversations?.operation(context, request.requestId, { ...operation, status: 'pending' });

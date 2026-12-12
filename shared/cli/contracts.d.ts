@@ -1,3 +1,4 @@
+import type { SpanRecord } from '../logging/spanContext.js';
 /** Wire contracts only. No renderer service or Node dependencies. */
 export interface CommandScope {
   source: string;
@@ -5,11 +6,13 @@ export interface CommandScope {
   senderId?: string;
   verifiedPrivateOwner?: boolean;
   channelKey?: string;
+  memoryArchive?: { platform: string; scope: 'group' | 'private'; id: string };
 }
 export interface CommandRequest {
   invocationId: string;
   issuedAt: number;
   requestId?: string;
+  originRequestId?: string;
   command: string;
   args: Record<string, unknown>;
   traceId?: string;
@@ -18,6 +21,7 @@ export interface CommandRequest {
 }
 export interface CommandDefinition {
   name: string;
+  audience?: 'core' | 'skill';
   description: string;
   skill: string;
   parameters: Record<string, unknown>;
@@ -27,8 +31,11 @@ export interface CommandDefinition {
   journalExcludedArgs?: readonly string[];
   /** 当前对话图片注入到该参数，模型工具调用不需要自行提供它。 */
   turnImageArgument?: string;
+  taskIdArgument?: string;
+  executionMode?: 'parallel' | 'sequential';
 }
 export interface CommandSession {
+  recordSpan?(span: SpanRecord): Promise<void>;
   invoke(request: CommandRequest): Promise<unknown>;
   close(): Promise<void>;
   claim(requestId: string, text: string): Promise<CommandClaim>;
@@ -43,6 +50,7 @@ export interface CommandClaim {
   compaction?: ContextCompaction;
 }
 export interface CliBridgeApi {
+  recordSpan?(session: string, span: SpanRecord): Promise<void>;
   open(scope: CommandScope): Promise<string | null>;
   invoke(session: string, request: CommandRequest): Promise<unknown>;
   close(session: string): Promise<void>;

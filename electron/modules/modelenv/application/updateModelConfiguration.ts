@@ -8,6 +8,9 @@ export interface ModelCommandDependencies {
     updateConfiguration(modelPath: string, patch: object): Record<string, unknown>;
     getConfiguration(modelPath: string): unknown;
     getInteractionView(modelPath: string): unknown;
+    getMemory(modelPath: string | null | undefined): unknown;
+    loadRecentMemoryTurns(modelPath: string | null | undefined, query: unknown): unknown;
+    recallMemoryEpisodes(modelPath: string | null | undefined, query: unknown): unknown;
   };
   live2dEnvironmentService: {
     root: { settings: unknown; currentModelPath: string | null };

@@ -10,10 +10,17 @@ export type DisplayLanguage = 'zh' | 'en' | 'ja' | 'ko';
 export type SpeakLanguage = 'all_zh' | 'all_en' | 'all_ja' | 'all_ko' | 'all_yue' | 'auto';
 
 export interface ChannelReport {
+  trace?: { traceId: string; spanId: string };
   id: string;
   requestId: string;
   conversationId: string;
   text: string;
+  taskId?: string;
+  dispatchId?: string;
+  status?: string;
+  sender?: { id: string; displayName?: string };
+  isOwner?: boolean;
+  memoryArchive?: { platform: string; scope: 'group' | 'private'; id: string };
 }
 
 export interface ConversationChannelOptions {
@@ -39,6 +46,9 @@ export interface ConversationMemoryArchive {
 }
 
 export interface ConversationRequest {
+  /** Renderer-internal marker for reminder generation requests. */
+  readonly inboxKind?: 'reminder';
+  readonly reminderId?: string;
   readonly occurredAt?: number;
   readonly receivedAt?: number;
   /** Current-message image data URLs. Up to four images, each at most 5 MiB decoded. */

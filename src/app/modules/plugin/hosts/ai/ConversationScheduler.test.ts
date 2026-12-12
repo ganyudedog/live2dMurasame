@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ConversationChannelOptions } from '../../types';
 import { ConversationScheduler } from './ConversationScheduler';
 
@@ -12,6 +12,34 @@ const options = (mode: 'queue' | 'interrupt' | 'concurrent' = 'queue'): Conversa
 };
 
 describe('ConversationScheduler', () => {
+  it.each(['queued', 'running', 'needs_approval', 'unknown'])('keeps %s reports out of inbox', async status => {
+    const execute = vi.fn(async () => {});
+    const host = new ConversationScheduler(execute);
+    const deliverReport = vi.fn(async () => ({ accepted: true as const }));
+    host.openChannel({ ...options(), deliverReport });
+    await host.deliverReport('test', 'conversation', {
+      id: 'report', taskId: 'task', requestId: 'original', conversationId: 'conversation', text: '进度', status,
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(deliverReport).not.toHaveBeenCalled();
+    expect(host.inbox.pending()).toEqual([]);
+    host.dispose();
+  });
+  it('preserves a backend dispatch identifier through the task inbox', async () => {
+    const execute = vi.fn(async (_options, _request, context) => {
+      expect(context.inboxItem).toMatchObject({ taskId: 'task', dispatchId: 'original-child' });
+      context.emit({ text: '已核实任务完成', status: 'done' });
+    });
+    const host = new ConversationScheduler(execute);
+    const deliverReport = vi.fn(async () => ({ accepted: true as const }));
+    host.openChannel({ ...options(), deliverReport });
+    try {
+      await host.deliverReport('test', 'conversation', { id: 'terminal', taskId: 'task', dispatchId: 'original-child',
+        requestId: 'original', conversationId: 'conversation', text: '结果', status: 'completed' });
+      await vi.waitFor(() => expect(deliverReport).toHaveBeenCalled());
+      expect(execute).toHaveBeenCalledOnce();
+    } finally { host.dispose(); }
+  });
   it('keeps a bounded FIFO queue per channel', async () => {
     const pending = new Map<string, () => void>();
     const host = new ConversationScheduler(async (_options, request, context) => new Promise<void>((resolve) => {
@@ -32,16 +60,26 @@ describe('ConversationScheduler', () => {
     host.dispose();
   });
 
-  it('cancels the previous interaction in interrupt mode', async () => {
+  it('queues later messages in the same conversation in interrupt mode', async () => {
     const aborted: string[] = [];
+    const started: string[] = [];
+    const pending = new Map<string, () => void>();
     const host = new ConversationScheduler(async (_options, request, context) => {
-      await new Promise<void>((resolve) => context.signal.addEventListener('abort', () => { aborted.push(request.requestId!); resolve(); }, { once: true }));
+      started.push(request.requestId!);
+      await new Promise<void>((resolve) => {
+        pending.set(request.requestId!, resolve);
+        context.signal.addEventListener('abort', () => { aborted.push(request.requestId!); resolve(); }, { once: true });
+      });
     });
     const channel = host.openChannel(options('interrupt'));
     expect(channel.sendText({ requestId: 'a', text: 'a', interactionKey: 'same' }).accepted).toBe(true);
     channel.sendText({ requestId: 'b', text: 'b', interactionKey: 'same' });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(aborted).toContain('a');
+    expect(aborted).toEqual([]);
+    expect(started).toEqual(['a']);
+    pending.get('a')?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).toEqual(['a', 'b']);
     channel.dispose();
   });
 
@@ -51,11 +89,11 @@ describe('ConversationScheduler', () => {
       starts.push(request.requestId!);
       await new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true }));
     });
-    const one = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 2, maxQueued: 0 } });
+    const one = host.openChannel({ ...options('concurrent'), conversationId: 'one', interaction: { mode: 'concurrent', maxConcurrent: 2, maxQueued: 0 } });
     const two = host.openChannel(options('queue'));
-    one.sendText({ requestId: 'one-a', text: 'a' });
-    one.sendText({ requestId: 'one-b', text: 'b' });
-    one.sendText({ requestId: 'one-c', text: 'c' });
+    one.sendText({ requestId: 'one-a', text: 'a', conversationId: 'a' });
+    one.sendText({ requestId: 'one-b', text: 'b', conversationId: 'b' });
+    one.sendText({ requestId: 'one-c', text: 'c', conversationId: 'c' });
     two.sendText({ requestId: 'two-a', text: 'a' });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(starts.sort()).toEqual(['one-a', 'one-b', 'two-a']);
@@ -78,8 +116,8 @@ describe('ConversationScheduler', () => {
     const first = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 2, maxQueued: 2 } });
     const second = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 2, maxQueued: 2 } });
 
-    first.sendText({ requestId: 'first-a', text: 'a' });
-    first.sendText({ requestId: 'first-b', text: 'b' });
+    first.sendText({ requestId: 'first-a', text: 'a', conversationId: 'first-a' });
+    first.sendText({ requestId: 'first-b', text: 'b', conversationId: 'first-b' });
     second.sendText({ requestId: 'second-a', text: 'c' });
     expect(starts).toEqual(['first-a', 'first-b']);
 
@@ -106,10 +144,10 @@ describe('ConversationScheduler', () => {
       interaction: { mode: 'concurrent', maxConcurrent: 2, maxQueued: 1 },
     });
     expect(channel.sendText({ requestId: 'a1', text: 'a', conversationId: 'group-a' }).accepted).toBe(true);
-    expect(channel.sendText({ requestId: 'a2', text: 'a', conversationId: 'group-a' }).accepted).toBe(true);
-    expect(channel.sendText({ requestId: 'a3', text: 'a', conversationId: 'group-a' }).reason).toBe('queued');
-    expect(channel.sendText({ requestId: 'b1', text: 'b', conversationId: 'group-b' }).reason).toBe('queue-full');
-    expect(started.sort()).toEqual(['a1', 'a2']);
+    expect(channel.sendText({ requestId: 'a2', text: 'a', conversationId: 'group-a' }).reason).toBe('queued');
+    expect(channel.sendText({ requestId: 'a3', text: 'a', conversationId: 'group-a' }).reason).toBe('queue-full');
+    expect(channel.sendText({ requestId: 'b1', text: 'b', conversationId: 'group-b' }).accepted).toBe(true);
+    expect(started.sort()).toEqual(['a1', 'b1']);
     channel.dispose();
     host.dispose();
   });
@@ -125,8 +163,8 @@ describe('ConversationScheduler', () => {
       });
     }, 1);
     const hold = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 1, maxQueued: 0 } });
-    const one = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 1, maxQueued: 2 } });
-    const two = host.openChannel({ ...options('concurrent'), interaction: { mode: 'concurrent', maxConcurrent: 1, maxQueued: 2 } });
+    const one = host.openChannel({ ...options('concurrent'), conversationId: 'one', interaction: { mode: 'concurrent', maxConcurrent: 1, maxQueued: 2 } });
+    const two = host.openChannel({ ...options('concurrent'), conversationId: 'two', interaction: { mode: 'concurrent', maxConcurrent: 1, maxQueued: 2 } });
     hold.sendText({ requestId: 'hold', text: 'hold' });
     expect(one.sendText({ requestId: 'a', text: 'a' }).reason).toBe('queued');
     expect(one.sendText({ requestId: 'b', text: 'b' }).reason).toBe('queued');

@@ -4,19 +4,23 @@ import { ActionCatalogService } from './ActionCatalogService';
 import { MemoryService } from './MemoryService';
 import { isString, normalizeReplyText, normalizeDisplayLang, normalizeSpeakLang } from '../domain/config';
 import type { TraceScope, LogService } from '@app/shared/logging/LogService';
-import { requestStage2LLM, requestStructuredLLM } from '../infrastructure/llmClient';
+import { requestStructuredLLM } from '../infrastructure/llmClient';
 import { parseStage2Reply, SentenceStreamParser, type ParsedSentence } from '../domain/replyParser';
 import type { ActionCapability } from '../../../../live2d/modules/actions/domain/types';
 import type { ReasoningEffort, ReasoningSummaryEvent, Stage2AskResult, Stage2LLMConfig } from '../domain/types';
 import type { GenerationProgress } from '../domain/action-catalog/generation';
-import { runSkillLoop, type ReminderToolRequest } from '../application/skillLoop';
+import { type ReminderToolRequest } from '../application/skillLoop';
+import { runCoreAgent } from '../application/coreAgent';
 import { createPresenceRuntime, type PresenceRuntimeOptions } from '../infrastructure/presenceRuntime';
 import type { CommandSession } from '../../../../../../../shared/cli/contracts';
+import type { ConversationInboxItem } from '../infrastructure/ConversationInbox';
+import { PiConversation } from '../infrastructure/PiConversation';
 
 interface Stage2AskOptions {
   readonly images?: readonly string[];
   receivedAt?: number;
   requestId?: string;
+  inboxItem?: ConversationInboxItem;
   signal?: AbortSignal;
   trace: TraceScope;
   model?: string;
@@ -83,6 +87,11 @@ export class LlmService {
       (system, user, signal) => this.requestMemoryStructured(system, user, signal));
     this.presence = createPresenceRuntime(this.log);
   }
+
+  private readonly conversations = new Map<string, PiConversation>();
+  private feedback?: (id: string, sentences: ParsedSentence[]) => Promise<void>;
+
+  bindParentReply(deliver: NonNullable<LlmService['feedback']>): void { this.feedback = deliver; }
 
   bindPresence(options: PresenceRuntimeOptions): void {
     this.presence.bind(options);
@@ -193,6 +202,8 @@ export class LlmService {
     const modelPath = snapshot?.activeModelPath ?? null;
     let toolsHandled = false;
     const requestId = options.requestId ?? crypto.randomUUID();
+    let releaseChannel!: () => void;
+    const channelReady = new Promise<void>(resolve => { releaseChannel = resolve; });
     let commandSession: CommandSession | null | undefined;
     const assertCurrentModel = () => {
       options.signal?.throwIfAborted();
@@ -218,31 +229,14 @@ export class LlmService {
       const resolved = this.resolveConfig(options);
       assertCurrentModel();
       const receivedAt = options.receivedAt ?? Date.now();
-      const memoryRuntime = await this.memory.resolve(cleanText, options.trace, snapshot, receivedAt);
-      commandSession = options.cue ? null : await this.openCommands?.().catch((error) => {
-        options.trace.record('tool.session.unavailable', { error: String(error) });
+      const memoryRuntime = await this.memory.resolve(cleanText, options.trace, snapshot, receivedAt,
+        { deferConversationHistory: true });
+      commandSession = await this.openCommands?.().catch((error) => {
+        options.trace.record('tool.session.unavailable', { reason: String(error) });
         return null;
       });
+      if (options.inboxItem?.kind === 'task' && !commandSession) throw new Error('任务回报的查询会话不可用');
       let toolContext = '';
-      if (commandSession) {
-        try {
-          const tools = await runSkillLoop({ config: { ...resolved, reasoningEffort: options.reasoningEffort },
-            text: cleanText, images: options.images, requestId, signal: options.signal, session: commandSession, log: this.log,
-            ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
-            historyMessages: memoryRuntime.historyMessages,
-            reminderSpeakLang: snapshot?.modelConfig?.tts?.enabled ? this.resolveLanguageProfile(snapshot).speakLang : null,
-            onReminder: options.reminderChannel?.onReminder,
-            summarize: snapshot?.globalModelConfig?.memoryModel?.trim()
-              ? (system, user, signal) => this.requestMemoryStructured(system, user, signal) : undefined });
-          toolsHandled = tools.handled;
-          if (toolsHandled) {
-            toolContext = tools.context;
-          }
-        } catch (error) {
-          options.trace.record('tool.loop.unavailable', { error: String(error) });
-          toolContext = JSON.stringify({ error: String(error), note: '工具协调失败，执行状态需查询确认，不得声称成功。' });
-        }
-      }
       assertCurrentModel();
       const turnSnapshot = toolsHandled ? this.getConfigSnapshot() : snapshot;
       const languageProfile = this.resolveLanguageProfile(turnSnapshot);
@@ -255,6 +249,7 @@ export class LlmService {
       }));
       let parser = createParser();
       let speechPublished = false;
+      let textPublished = false;
       // 首次提交语音前仍可重新生成；暂存字幕和动作，避免放弃的正文出现在气泡里。
       const pendingEvents: ReturnType<SentenceStreamParser['push']> = [];
       const flushEvents = () => {
@@ -263,8 +258,10 @@ export class LlmService {
           assertCurrentModel();
           if (event.type === 'display-ready') {
             options.onSentenceDisplayReady?.({ sentenceIndex: event.sentenceIndex, displayText: event.displayText });
+            textPublished ||= Boolean(options.onSentenceDisplayReady);
           } else if (event.type === 'sentence-complete') {
             options.onSentenceStreaming?.(speechEnabled ? event.sentence : { ...event.sentence, speakText: '' });
+            textPublished ||= Boolean(options.onSentenceStreaming);
           }
         }
       };
@@ -285,19 +282,33 @@ export class LlmService {
               speechPublished = options.hasSubmittedSpeech?.() ?? true;
             }
           } else pendingEvents.push(event);
-          if (speechPublished) flushEvents();
+          if (speechPublished || (!speechEnabled && event.type === 'sentence-complete')) flushEvents();
         }
       };
 
-      // 发起对话
-      const llmResult = await requestStage2LLM(
-        {
+      const key = JSON.stringify([modelPath, 'local', 'desktop']);
+      const conversation = this.conversations.get(key) ?? new PiConversation(key);
+      this.conversations.set(key, conversation);
+      const llmResult = await runCoreAgent({
+        conversation, text: cleanText, requestId, signal: options.signal, channelReady,
+        sessionScope: { source: 'local', conversationId: 'desktop' },
+        taskReport: options.inboxItem?.kind === 'task' ? options.inboxItem : undefined,
+        openSession: () => this.openCommands?.() ?? Promise.resolve(null),
+        ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
+        onReminder: options.reminderChannel?.onReminder,
+        deliver: async (id, text, _origin, presentation) => {
+          if (!this.feedback) throw new Error('桌面父 agent 回复出口尚未就绪');
+          await this.feedback(id, presentation.sentences);
+          await this.memory.persistConversation(memoryRuntime, '任务结算', text, options.trace,
+            { requestId: id, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
+        },
+        config: {
           apiKey: resolved.apiKey,
           baseURL: resolved.baseURL,
           model: resolved.model,
-          temperature: resolved.temperature,
+          temperature: resolved.temperature, reasoningEffort: options.reasoningEffort,
         },
-        {
+        reply: {
           onAttempt: data => options.trace.record('llm.generation.attempt', data),
           captureBenchmark: payload => options.trace.captureModelBenchmark(payload),
           userText: cleanText, occurredAt: receivedAt, images: options.images,
@@ -324,7 +335,7 @@ export class LlmService {
             assertCurrentModel();
             options.onReasoningSummary?.(event);
           },
-          hasPublishedSentence: () => speechPublished,
+          hasPublishedSentence: () => speechPublished || textPublished,
           onAttemptDiscarded: () => {
             parser = createParser();
             streamedRawText = '';
@@ -344,7 +355,9 @@ export class LlmService {
             publishSentences(aggregateText);
           },
         },
-      );
+      });
+      toolContext = llmResult.context;
+      toolsHandled = llmResult.handled;
 
       assertCurrentModel();
 
@@ -413,11 +426,14 @@ export class LlmService {
         error: message,
       };
     } finally {
+      releaseChannel();
       await commandSession?.close().catch((error) => options.trace.record('tool.session.close.failed', { error: String(error) }));
     }
   }
 
   dispose(): void {
+    for (const runtime of this.conversations.values()) runtime.dispose();
+    this.conversations.clear();
     void this.presence.stop();
     this.memory.dispose();
   }

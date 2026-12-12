@@ -38,12 +38,11 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
   const reminderRuntime = deps.windowKind === 'pet' && deps.ai
     ? new ReminderRuntime({
       desktopDeliver: (sentence, reminderId, speakText) => deps.ai!.deliverReminder(sentence, reminderId, deps.config.modelConfig?.tts?.enabled ? speakText : undefined),
-      generate: (record, signal) => {
-        const requestId = `${record.id}:${record.dueAt}:${crypto.randomUUID()}`;
-        return deps.ai!.generateReminder(record.task!, requestId, signal);
-      },
+      inbox: deps.ai.conversationInbox,
+      consumeDesktop: (item, signal) => deps.ai!.consumeDesktop(item, signal),
       onDelivered: (record) => {
         const desktop = record.channel.kind === 'desktop';
+        if (desktop && record.task) return;
         const modelPath = record.history?.modelPath ?? (desktop ? deps.config.activeModelPath : undefined);
         const at = Date.now();
         if (desktop) deps.ai!.publishReminderHistory(record.id, record.sentence, modelPath ?? undefined, at);
@@ -56,11 +55,14 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
       },
     })
     : null;
+  const executionLifetime = new AbortController();
   const executeConversation = createDefaultConversationExecutor(deps.config, deps.log, {
+    signal: executionLifetime.signal,
     onReminder: (request, context, options, origin) => {
       if (!reminderRuntime) throw new Error('提醒运行时不可用');
       return reminderRuntime.apply(request, {
         kind: 'channel', channelId: context.channelId, source: options.source, conversationId: context.conversationId, requestId: context.requestId,
+        isOwner: origin.isOwner === true,
       }, deps.config.activeModelPath ? { modelPath: deps.config.activeModelPath, archive: origin.memoryArchive, sender: origin.sender } : undefined);
     },
   });
@@ -88,11 +90,12 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
         line: relationship && !relationship.needsSelection ? relationshipPromptBody({ relationship }) : '',
         userAddress: typeof userAddress === 'string' ? userAddress.trim() : '' };
     },
+    deps.ai?.conversationInbox,
   );
   const stopReports = deps.windowKind === 'pet' && deps.ai ? receiveTaskReports(ai, deps.ai, deps.log) : undefined;
   const reminders = reminderRuntime ? {
     add: (dueAt: number, sentence: string, channel?: { readonly kind: 'desktop' } | { readonly kind: 'channel'; readonly channelId: string; readonly source: string; readonly conversationId: string }) => reminderRuntime.add(dueAt, sentence, channel ?? { kind: 'desktop' }),
-    registerChannel: (channelId: string, deliver: ReminderChannelDelivery) => reminderRuntime.registerChannel(channelId, deliver),
+    registerChannel: (channelId: string, deliver: ReminderChannelDelivery, channelKey?: string) => reminderRuntime.registerChannel(channelId, deliver, channelKey),
     pendingChannels: (source = '') => reminderRuntime.pendingChannels(source),
     confirmDelivery: (reminderId: string, delivered: boolean, source = '') => reminderRuntime.confirmDelivery(reminderId, delivered, source),
     retryDue: () => reminderRuntime.retryDue(),
@@ -110,6 +113,7 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
   return {
     hosts,
     dispose() {
+      executionLifetime.abort();
       stopReports?.();
       ai.dispose();
       reminderRuntime?.dispose();

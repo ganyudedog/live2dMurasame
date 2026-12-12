@@ -1,6 +1,7 @@
 import { build } from 'esbuild';
+import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -21,21 +22,32 @@ export default class ProjectProvider {
         metafile: true,
         sourcemap: 'inline',
         platform: 'node',
-        format: 'cjs',
+        format: 'esm',
         tsconfig: 'tsconfig.app.json',
+        define: { 'import.meta.env.VITE_CAPTURE_MODEL_BENCHMARK': '"0"' },
         alias: {
           'registered-case': resolve('eval/cases', `${name}.ts`),
           openai: resolve('eval/model.ts'),
+          '@earendil-works/pi-ai/api/openai-completions': resolve('eval/model.ts'),
           '@app/modules/ai/modules/llm/infrastructure/llmClient': resolve('eval/model.ts'),
         },
-        external: ['mobx', 'zod'],
+        plugins: [{ name: 'node-dependencies', setup(builder) {
+          builder.onResolve({ filter: /^(mobx|zod|@earendil-works\/pi-agent-core|@earendil-works\/pi-ai)(\/|$)/ }, async args => {
+            if (args.pluginData?.resolved) return undefined;
+            const result = await builder.resolve(args.path, { kind: 'import-statement', resolveDir: process.cwd(), pluginData: { resolved: true } });
+            if (result.errors.length) return { errors: result.errors };
+            if (result.path.endsWith('.ts')) return { path: result.path };
+            return { path: pathToFileURL(result.path).href, external: true };
+          });
+        } }],
       });
       for (const path of Object.keys(metafile.inputs)) {
         if (relative('plugins', path).split(/[\\/]/)[0] !== '..')
           throw Error(`Production plugin import in evaluation: ${path}`);
       }
-      worker = new Worker(outputFiles[0].text, {
-        eval: true,
+      const entry = join(dir, 'worker.mjs');
+      await writeFile(entry, outputFiles[0].text);
+      worker = new Worker(entry, {
         workerData: { dir },
         env: { NODE_ENV: 'test' },
       });

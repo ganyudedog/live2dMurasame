@@ -1,3 +1,4 @@
+import { canonicalCommandSource } from '../../../../../../shared/cli/sourceIdentity.js';
 import { imageStats } from '../../../../../../shared/ai/turnImages.js';
 import type { ChannelReport } from '../../types/ai';
 import type {
@@ -8,6 +9,7 @@ import type {
   ConversationResponse,
   Disposable,
 } from '../../types';
+import { ConversationInbox, type ConversationInboxItem } from '@app/modules/ai/modules/llm/infrastructure/ConversationInbox';
 import { classifyConversationError, toPublicError } from '../../publicError';
 
 export interface PluginConversationExecutionContext {
@@ -15,24 +17,28 @@ export interface PluginConversationExecutionContext {
   readonly requestId: string;
   readonly conversationId: string;
   readonly signal: AbortSignal;
+  readonly inboxItem?: ConversationInboxItem;
   emit(response: Omit<ConversationResponse, 'channelId' | 'requestId' | 'conversationId'>): void;
 }
 
-export type PluginConversationExecutor = (
+export type PluginConversationExecutor = ((
   options: ConversationChannelOptions,
   request: ConversationRequest,
   context: PluginConversationExecutionContext,
-) => Promise<void>;
+) => Promise<void>) & { dispose?: () => void };
 
-type Job = { id: string; controller: AbortController; run: () => Promise<void> };
+type Job = { id: string; controller: AbortController; run: () => Promise<void>; item: ConversationInboxItem; onFailure?: () => void };
 type PoolJob = {
   key: string;
+  group: string;
+  limit: number;
   run: () => Promise<void>;
   onStart: () => void;
   onError: (error: unknown) => void;
   onComplete: () => void;
 };
 interface ConversationPool {
+  readonly inbox: ConversationInbox;
   enqueue(job: PoolJob): 'running' | 'queued' | 'disposed';
   cancelQueued(key: string): boolean;
   isDisposed(): boolean;
@@ -41,19 +47,26 @@ const makeId = (prefix: string): string => `${prefix}_${Date.now().toString(36)}
 
 /** Per-channel policy and a shared execution pool. AiHost is the public API. */
 export class ConversationScheduler implements ConversationPool {
+  readonly inbox: ConversationInbox;
   private readonly channels = new Set<PluginConversationChannel>();
   private readonly execute: PluginConversationExecutor;
   private readonly maxConcurrent: number;
   private readonly waiting: PoolJob[] = [];
   private readonly running = new Set<string>();
+  private readonly groupCounts = new Map<string, number>();
+  private readonly processingReports = new Map<string, string>();
+  private readonly deliveredReports = new Map<string, { accepted: true; receiptId?: string }>();
+  private readonly reportsInFlight = new Set<string>();
   private disposed = false;
 
 
   constructor(
     execute: PluginConversationExecutor,
     maxConcurrent = 4,
+    inbox = new ConversationInbox(),
   ) {
     this.execute = execute;
+    this.inbox = inbox;
     this.maxConcurrent = clamp(maxConcurrent, 1, 16);
   }
 
@@ -67,9 +80,39 @@ export class ConversationScheduler implements ConversationPool {
   }
 
   async deliverReport(source: string, channelKey: string | undefined, report: ChannelReport) {
+    if (report.status !== 'completed' && report.status !== 'failed') return 'pending';
     const channel = [...this.channels].find(({ options }) =>
-      options.source === source && options.conversationId === channelKey && options.deliverReport);
-    return channel?.options.deliverReport?.(report) ?? 'pending';
+      canonicalCommandSource(options.source) === canonicalCommandSource(source) && options.conversationId === channelKey && options.deliverReport);
+    if (!channel) return 'pending';
+    const delivered = this.deliveredReports.get(report.id);
+    if (delivered) return delivered;
+    const generated = this.processingReports.get(report.id);
+    if (generated) {
+      const result = await channel.options.deliverReport?.({ ...report, requestId: report.requestId, text: generated });
+      if (typeof result === 'object' && result.accepted) {
+        this.deliveredReports.set(report.id, result);
+        this.processingReports.delete(report.id);
+      }
+      return result ?? 'pending';
+    }
+    if (this.reportsInFlight.has(report.id)) return 'pending';
+    this.reportsInFlight.add(report.id);
+    const queued = channel.enqueueTaskReport(report, async text => {
+      this.processingReports.set(report.id, text);
+      try {
+        const result = await channel.options.deliverReport?.({ ...report, requestId: report.requestId, text });
+        if (typeof result === 'object' && result.accepted) {
+          this.deliveredReports.set(report.id, result);
+          this.processingReports.delete(report.id);
+        }
+      } finally {
+        this.reportsInFlight.delete(report.id);
+      }
+    }, () => {
+      this.reportsInFlight.delete(report.id);
+    });
+    if (!queued) this.reportsInFlight.delete(report.id);
+    return 'pending';
   }
 
   enqueue(job: PoolJob): 'running' | 'queued' | 'disposed' {
@@ -95,13 +138,17 @@ export class ConversationScheduler implements ConversationPool {
     this.disposed = true;
     [...this.channels].forEach((channel) => channel.dispose());
     this.channels.clear();
+    this.execute.dispose?.();
   }
 
   private pump(): void {
     while (!this.disposed && this.running.size < this.maxConcurrent && this.waiting.length) {
-      const job = this.waiting.shift();
+      const index = this.waiting.findIndex(job => (this.groupCounts.get(job.group) ?? 0) < job.limit);
+      if (index < 0) return;
+      const job = this.waiting.splice(index, 1)[0];
       if (!job) return;
       this.running.add(job.key);
+      this.groupCounts.set(job.group, (this.groupCounts.get(job.group) ?? 0) + 1);
       job.onStart();
       let execution: Promise<void>;
       try {
@@ -111,6 +158,7 @@ export class ConversationScheduler implements ConversationPool {
       }
       void execution.catch(job.onError).finally(() => {
         this.running.delete(job.key);
+        this.groupCounts.set(job.group, (this.groupCounts.get(job.group) ?? 1) - 1);
         job.onComplete();
         this.pump();
       });
@@ -122,14 +170,14 @@ class PluginConversationChannel implements ConversationChannel {
   readonly id = makeId('channel');
   readonly options: ConversationChannelOptions;
   private readonly listeners = new Set<(response: ConversationResponse) => void>();
-  private readonly jobs: Job[] = [];
   private readonly controllers = new Map<string, AbortController>();
   private readonly conversations = new Map<string, string>();
-  private readonly interactionKeys = new Map<string, string>();
   /** Requests reserved in the host pool, including globally queued requests. */
   private readonly scheduled = new Set<string>();
   private readonly active = new Set<string>();
   private readonly terminal = new Set<string>();
+  private readonly failed = new Set<string>();
+  private readonly replies = new Map<string, ConversationResponse>();
   private readonly maxConcurrent: number;
   private readonly maxQueued: number;
   private disposed = false;
@@ -164,6 +212,55 @@ class PluginConversationChannel implements ConversationChannel {
     return this.proactiveSender?.(text.trim(), requestId, conversationId) ?? false;
   }
 
+  enqueueTaskReport(report: ChannelReport, onReply: (text: string) => Promise<void>, onFailure: () => void): boolean {
+    if (this.disposed || this.closing) return false;
+    const requestId = `task:${report.id}`;
+    const request: ConversationRequest = {
+      requestId,
+      text: report.text,
+      ...(report.sender ? { sender: report.sender } : {}),
+      isOwner: report.isOwner === true,
+      ...(report.memoryArchive ? { memoryArchive: report.memoryArchive } : {}),
+    };
+    const controller = new AbortController();
+    this.controllers.set(requestId, controller);
+    this.conversations.set(requestId, report.conversationId);
+    const inboxItem: ConversationInboxItem = {
+      kind: 'task', requestId, reportId: report.id, taskId: report.taskId ?? report.id, dispatchId: report.dispatchId,
+      originRequestId: report.requestId,
+      status: report.status ?? 'unknown', detail: report.text, body: report.text,
+      source: this.options.source, channelKey: this.options.conversationId,
+      conversationId: report.conversationId, isOwner: report.isOwner === true,
+      ...(report.sender ? { sender: report.sender } : {}),
+      ...(report.memoryArchive ? { archive: report.memoryArchive } : {}),
+    };
+    this.submit({
+      id: requestId,
+      controller,
+      item: inboxItem,
+      onFailure,
+      run: async () => {
+        try {
+          let response: ConversationResponse | undefined;
+          await this.execute(this.options, request, {
+            channelId: this.id, requestId, conversationId: report.conversationId, signal: controller.signal,
+            inboxItem,
+            emit: value => {
+              if (value.status === 'done') response = { ...value, channelId: this.id, requestId, conversationId: report.conversationId };
+            },
+          });
+          if (!response?.text.trim()) throw new Error('Task report conversation produced no reply');
+          this.terminal.add(requestId);
+          await onReply(response.text);
+        } catch (error) {
+          onFailure();
+          throw error;
+        }
+      },
+    });
+    return true;
+  }
+
   private enqueue(request: ConversationRequest): ConversationRequestResult {
     const requestId = request.requestId?.trim() || makeId('request');
     try { imageStats(request.images); } catch { return { requestId, accepted: false, reason: 'invalid' }; }
@@ -174,27 +271,33 @@ class PluginConversationChannel implements ConversationChannel {
       return { requestId, accepted: false, reason: 'disposed' };
     }
     if (this.controllers.has(requestId)) return { requestId, accepted: false, reason: 'duplicate' };
-
     const conversationId = request.conversationId?.trim() || this.options.conversationId;
-    const interactionKey = request.interactionKey?.trim() || conversationId;
-    if (this.options.interaction.mode === 'interrupt') this.cancelInteraction(interactionKey);
+    const cached = this.replies.get(JSON.stringify([conversationId, requestId]));
+    if (cached) {
+      queueMicrotask(() => { if (!this.disposed) this.listeners.forEach(listener => listener(cached)); });
+      return { requestId, accepted: true };
+    }
 
     const controller = new AbortController();
     this.controllers.set(requestId, controller);
     this.conversations.set(requestId, conversationId);
-    this.interactionKeys.set(requestId, interactionKey);
-    const queuedCount = this.jobs.length + this.scheduled.size - this.active.size;
-    const waitingForSlot = this.scheduled.size >= this.maxConcurrent;
+    const queuedCount = this.controllers.size - this.active.size - 1;
+    const waitingForSlot = this.scheduled.size >= this.maxConcurrent || this.scheduler.inbox.hasConversation(this.options.source, this.options.conversationId, conversationId);
     if (waitingForSlot && queuedCount >= this.maxQueued) {
       this.removeRequest(requestId);
       return { requestId, accepted: false, reason: 'queue-full' };
     }
-    this.jobs.push({
+    this.submit({
       id: requestId,
       controller,
+      item: {
+        kind: request.inboxKind === 'reminder' ? 'reminder' : 'user', requestId,
+        source: this.options.source, channelKey: this.options.conversationId, conversationId,
+        body: text, isOwner: request.isOwner === true, sender: request.sender,
+        archive: request.memoryArchive, images: request.images, reminderId: request.reminderId,
+      },
       run: () => this.run(requestId, { ...request, receivedAt, requestId, text, ...(request.images ? { images: [...request.images] } : {}) }, controller),
     });
-    this.pump();
     return {
       requestId,
       accepted: true,
@@ -206,15 +309,10 @@ class PluginConversationChannel implements ConversationChannel {
     for (const id of requestId ? [requestId] : [...this.controllers.keys()]) {
       const controller = this.controllers.get(id);
       if (!controller || this.terminal.has(id)) continue;
-      const localQueued = this.removeQueued(id);
-      const poolQueued = !localQueued && this.scheduler.cancelQueued(this.poolKey(id));
       this.emit(id, { text: '', status: 'cancelled' }, controller);
       controller.abort();
-      if (localQueued || poolQueued) {
-        this.scheduled.delete(id);
-        this.removeRequest(id);
-        this.pump();
-      }
+      if (this.scheduler.inbox.cancelQueued({ source: this.options.source, channelKey: this.options.conversationId,
+        conversationId: this.conversations.get(id) ?? this.options.conversationId, requestId: id })) this.removeRequest(id);
     }
   }
 
@@ -228,39 +326,40 @@ class PluginConversationChannel implements ConversationChannel {
     this.closing = true;
     this.cancel();
     this.disposed = true;
-    this.jobs.splice(0);
     this.listeners.clear();
     this.onDisposed();
   }
 
-  private pump(): void {
-    while (!this.disposed && this.scheduled.size < this.maxConcurrent && this.jobs.length) {
-      const job = this.jobs.shift();
-      if (!job) return;
+  private submit(job: Job): void {
+    const completion = this.scheduler.inbox.enqueue(job.item, () => new Promise<void>((resolve, reject) => {
+      if (job.controller.signal.aborted || this.disposed) { reject(new Error('请求已取消')); return; }
       this.scheduled.add(job.id);
+      const abort = () => {
+        if (this.scheduler.cancelQueued(this.poolKey(job.id))) reject(new Error('请求已取消'));
+      };
+      job.controller.signal.addEventListener('abort', abort, { once: true });
       const status = this.scheduler.enqueue({
-        key: this.poolKey(job.id),
+        key: this.poolKey(job.id), group: this.id, limit: this.maxConcurrent,
         onStart: () => this.active.add(job.id),
         run: async () => {
           await job.run();
           if (!this.terminal.has(job.id) && !job.controller.signal.aborted) {
             this.emit(job.id, publicFailure('executor ended without a terminal response'), job.controller);
           }
+          if (this.failed.has(job.id)) throw new Error('本轮回复未成功完成');
         },
-        onError: (error) => this.emit(job.id, publicFailure(error), job.controller),
+        onError: reject,
         onComplete: () => {
+          job.controller.signal.removeEventListener('abort', abort);
           this.active.delete(job.id);
           this.scheduled.delete(job.id);
-          this.removeRequest(job.id);
-          this.pump();
+          resolve();
         },
       });
-      if (status === 'disposed') {
-        this.scheduled.delete(job.id);
-        this.removeRequest(job.id);
-        this.emit(job.id, publicFailure('Conversation host is disposed'), job.controller);
-      }
-    }
+      if (status === 'disposed') reject(new Error('Conversation host is disposed'));
+    }));
+    void completion.catch(error => { job.onFailure?.(); this.emit(job.id, publicFailure(error), job.controller); })
+      .finally(() => { if (this.controllers.get(job.id) === job.controller) this.removeRequest(job.id); });
   }
 
   private async run(
@@ -275,26 +374,21 @@ class PluginConversationChannel implements ConversationChannel {
       requestId,
       conversationId,
       signal: controller.signal,
+      inboxItem: { kind: request.inboxKind === 'reminder' ? 'reminder' : 'user', requestId,
+        source: this.options.source, channelKey: this.options.conversationId, conversationId,
+        body: request.text, isOwner: request.isOwner === true, archive: request.memoryArchive,
+        sender: request.sender, images: request.images, reminderId: request.reminderId },
       emit: (response) => this.emit(requestId, response, controller),
     });
-  }
-
-  private cancelInteraction(key: string): void {
-    [...this.interactionKeys.entries()].filter(([, value]) => value === key).forEach(([id]) => this.cancel(id));
-  }
-
-  private removeQueued(id: string): boolean {
-    const index = this.jobs.findIndex((job) => job.id === id);
-    if (index < 0) return false;
-    this.jobs.splice(index, 1);
-    return true;
   }
 
   private removeRequest(id: string): void {
     this.controllers.delete(id);
     this.conversations.delete(id);
-    this.interactionKeys.delete(id);
     this.terminal.delete(id);
+    this.failed.delete(id);
+    this.scheduled.delete(id);
+    this.active.delete(id);
   }
 
   private poolKey(id: string): string { return `${this.id}/${id}`; }
@@ -306,12 +400,14 @@ class PluginConversationChannel implements ConversationChannel {
   ): void {
     if (this.disposed || (controller && this.controllers.get(id) !== controller) || this.terminal.has(id)) return;
     if (response.status !== 'streaming') this.terminal.add(id);
+    if (response.status === 'error' || response.status === 'cancelled' || (response.status === 'done' && !response.text.trim())) this.failed.add(id);
     const full: ConversationResponse = {
       channelId: this.id,
       requestId: id,
       conversationId: this.conversations.get(id) ?? this.options.conversationId,
       ...response,
     };
+    if (response.status === 'done' && response.text.trim()) this.replies.set(JSON.stringify([full.conversationId, id]), full);
     this.listeners.forEach((listener) => {
       try { listener(full); } catch (error) { console.error('[PluginConversation] response listener failed', error); }
     });

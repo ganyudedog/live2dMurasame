@@ -1,11 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
 import { startService } from './main.mjs';
 import { feishuPlugin } from './index.tsx';
+import { ReminderRuntime } from '../../src/app/modules/ai/modules/reminders/ReminderRuntime';
 
 
-const sdk = vi.hoisted(() => ({ handlers: new Map(), reply: vi.fn() }));
+const sdk = vi.hoisted(() => ({ handlers: new Map(), reply: vi.fn(), create: vi.fn() }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ LarkChannel: class {
-  rawClient = { im: { message: { reply: sdk.reply } } };
+  rawClient = { im: { message: { reply: sdk.reply, create: sdk.create } }, application: { applicationCollaborators: {
+    get: async () => ({ code: 0, data: { collaborators: [{ user_id: 'ou_owner', type: 'owner' }] } }),
+  } } };
   on(name, listener) { sdk.handlers.set(name, listener); }
   async connect() {}
   async disconnect() {}
@@ -31,7 +34,7 @@ describe('Feishu channel', () => {
     let respond, deliverReport;
     const channel = { sendText, onResponse: fn => { respond = fn; return () => {}; }, dispose: vi.fn() };
     const disposers = [];
-    const context = { windowKind: 'pet', host: { ai: { openChannel: options => { deliverReport = options.deliverReport; return channel; } } }, storage, subscriptions: { add: fn => disposers.push(fn) }, logger: { warn: vi.fn() } };
+    const context = { manifest: feishuPlugin.manifest, windowKind: 'pet', host: { ai: { openChannel: options => { deliverReport = options.deliverReport; return channel; } } }, storage, subscriptions: { add: fn => disposers.push(fn) }, logger: { warn: vi.fn() } };
     try {
       await feishuPlugin.activate(context);
       const message = { messageId: 'om_in', chatId: 'oc_chat', senderId: 'owner', content: 'hello', chatType: 'group', mentionedBot: false };
@@ -97,6 +100,36 @@ describe('Feishu channel', () => {
       await feishuPlugin.activate(context);
       sdk.handlers.get('message')(dm);
       expect(sendText).toHaveBeenCalledTimes(4);
+      disposers.splice(0).forEach(dispose => dispose());
+      const source = 'plugin:live2d.feishu';
+      const dueAt = Date.now() - 1000;
+      let stored = JSON.stringify([{ id: 'reminder_feishu:om_in:7:0', dueAt, sentence: '', task: '调研', cron: '0 16 * * *', timezone: 'Asia/Shanghai',
+        channel: { kind: 'channel', channelId: 'old', source, conversationId: 'oc_chat', requestId: 'feishu:om_in' },
+        history: { sender: { id: 'ou_owner' }, archive: { platform: 'feishu', scope: 'private', id: 'oc_chat' } } }]);
+      vi.stubGlobal('localStorage', { getItem: () => stored, setItem: (_, value) => { stored = value; } });
+      const runtime = new ReminderRuntime({ desktopDeliver: vi.fn() });
+      try {
+        channel.id = 'current';
+        channel.options = { conversationId: 'feishu' };
+        context.host.reminders = { pendingChannels: () => runtime.pendingChannels(source), registerChannel: runtime.registerChannel.bind(runtime),
+          confirmDelivery: (id, ok) => runtime.confirmDelivery(id, ok, source) };
+        await feishuPlugin.activate(context);
+        await vi.waitFor(() => expect(storage.get('connection')).toBe('connected'));
+        await vi.waitFor(() => expect(sendText).toHaveBeenCalledTimes(5));
+        const request = sendText.mock.calls.at(-1)[0];
+        expect(request).toMatchObject({ inboxKind: 'reminder', isOwner: true, conversationId: 'oc_chat', text: '调研' });
+        let acknowledge;
+        sdk.create.mockImplementationOnce(() => new Promise(resolve => { acknowledge = resolve; }));
+        respond({ requestId: request.requestId, status: 'done', text: '处理中' });
+        await vi.waitFor(() => expect(sdk.create).toHaveBeenCalledOnce());
+        expect(JSON.parse(stored)[0].submittedText).toBe('处理中');
+        acknowledge({ code: 0, data: { message_id: 'om_sent' } });
+        await vi.waitFor(() => expect(JSON.parse(stored)[0].dueAt).toBeGreaterThan(dueAt));
+        sdk.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_result' } });
+        await deliverReport({ id: 'result_two', requestId: request.requestId, conversationId: 'oc_chat', text: '调研结果' });
+        await vi.waitFor(() => expect(sdk.create).toHaveBeenCalledTimes(2));
+        for (const [body] of sdk.create.mock.calls) expect(body.data.receive_id).toBe('oc_chat');
+      } finally { runtime.dispose(); vi.unstubAllGlobals(); }
     } finally {
       disposers.forEach(dispose => dispose());
       stopService();

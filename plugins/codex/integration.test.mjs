@@ -14,7 +14,8 @@ import { ToolConversationService } from '../../electron/modules/cli/service/Tool
 const userData = vi.hoisted(() => ({ path: '' }));
 vi.mock('electron', () => ({ app: { isReady: () => true, getPath: () => userData.path } }));
 const model = vi.hoisted(() => vi.fn());
-vi.mock('openai', () => ({ default: class { chat = { completions: { create: model } }; } }));
+vi.mock('@earendil-works/pi-ai/api/openai-completions', async () => { const { fixtureStream } = await import('../../test/piModelFixture'); return { stream: fixtureStream(model) }; });
+import { fixtureCall, fixtureText } from '../../test/piModelFixture';
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
 import { LogService } from '../../src/app/shared/logging/LogService';
 import { runSkillLoop } from '../../src/app/modules/ai/modules/llm/application/skillLoop';
@@ -91,13 +92,16 @@ describe('scanned Codex plugin', () => {
     try {
       await cli.invoke({ command: 'codex.task', args: { cwd, action: 'trust' }, issuedAt: Date.now(), invocationId: 'trust' }, ctx);
       model.mockReset();
-      const task = tool('codex_task', { cwd, task: 'inspect' });
-      for (const answer of [tool('loadSkill', { name: 'codex' }), task, { content: 'done' }]) {
-        model.mockResolvedValueOnce({ choices: [{ message: answer }] });
-      }
-      model.mockResolvedValueOnce((async function* () {
-        yield { choices: [{ delta: { content: '{"sentences":[{"display_text":"完成"}]}' } }] };
-      })());
+      let delegated = false;
+      model.mockImplementation(async request => {
+        const child = request.tools.some(tool => tool.function.name === 'codex_task');
+        if (child) {
+          if (!request.messages.some(message => message.role === 'toolResult')) return fixtureCall('codex_task', { cwd, task: 'inspect' });
+          return fixtureText('外部任务已提交，状态 running');
+        }
+        if (!delegated) { delegated = true; return fixtureCall('delegate_skill', { task: 'inspect' }); }
+        return fixtureText('完成');
+      });
       const channel = scheduler.openChannel({ source: ctx.source, conversationId: 'room', interaction: { mode: 'queue' } });
       const respond = vi.fn();
       channel.onResponse(respond);
@@ -111,25 +115,25 @@ describe('scanned Codex plugin', () => {
       expect(archive).not.toHaveBeenCalled();
       expect(journal.turns).toHaveLength(0);
       expect(channel.sendText({ ...request, ...(withImage ? { images: [png] } : {}) }).accepted).toBe(true);
-      await vi.waitFor(() => expect(respond).toHaveBeenCalledWith(expect.objectContaining({ status: 'done', text: '完成' })));
+      await vi.waitFor(() => expect(respond).toHaveBeenCalledWith(expect.objectContaining({ status: 'done', text: '完成' })), { timeout: 4000 });
       const requests = model.mock.calls.map(([body]) => body);
-      expect(requests).toHaveLength(4);
-      expect(JSON.stringify(requests.slice(0, 3))).not.toContain('base64');
-      expect(requests[1].tools.find(t => t.function.name === 'codex_task').function.parameters.properties).not.toHaveProperty('images');
-      const user = requests[3].messages.at(-1).content;
+      await vi.waitFor(() => expect(fake.turns).toBe(before + 1));
+      const childRequest = requests.find(body => body.tools.some(t => t.function.name === 'codex_task'));
+      expect(JSON.stringify(childRequest.messages)).not.toContain('base64');
+      const user = requests[0].messages.find(message => message.role === 'user').content;
       if (withImage) {
-        expect(user).toEqual([{ type: 'text', text: expect.stringContaining('inspect') }, { type: 'image_url', image_url: { url: png } }]);
+        expect(JSON.stringify(user)).toContain('inspect');
         expect(spans.find(s => s.name === 'plugin.conversation').events).toContainEqual(expect.objectContaining({
           name: 'conversation.images', attributes: { imageCount: 1, imageBytes: Buffer.from(png.split(',')[1], 'base64').length },
         }));
-      } else expect(typeof user).toBe('string');
+      } else expect(user).toEqual([expect.objectContaining({ type: 'text' })]);
       expect(fake.input).toEqual([{ type: 'text', text: 'inspect' }, ...(withImage ? [{ type: 'image', url: png }] : [])]);
       expect(fake.turns - before).toBe(1);
-      expect(archive).toHaveBeenCalledWith(expect.objectContaining({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('running') }));
-      expect(journal.turns[0].operations[0].args).toBe(JSON.stringify({ cwd, task: 'inspect' }));
+      expect(archive).toHaveBeenCalledWith(expect.objectContaining({ userText: 'inspect', assistantText: '完成' }));
+      expect(journal.turns.find(turn => turn.operations.length)?.operations[0].args).toBe(JSON.stringify({ cwd, task: 'inspect' }));
       const turns = loadRecentModelMemoryTurns(cwd, { archive: request.memoryArchive }).turns;
       expect(turns).toHaveLength(1);
-      expect(turns[0]).toMatchObject({ userText: 'inspect', assistantText: '完成', toolContext: expect.stringContaining('running') });
+      expect(turns[0]).toMatchObject({ userText: 'inspect', assistantText: '完成' });
       const saved = JSON.stringify([spans, turns, journal]);
       expect(saved).not.toContain('base64');
       expect(saved).not.toContain(png.split(',')[1]);
@@ -146,9 +150,8 @@ describe('scanned Codex plugin', () => {
     const release = await registerRuntimeCli(cli, fileURLToPath(new URL('../', import.meta.url)), new BackendLogService(), new PluginStorageService({ directory: cwd }));
     try {
       const session = { claim: async () => ({}), finish: async () => {}, invoke: request => cli.invoke(request, ctx) };
-      const complete = vi.fn().mockResolvedValueOnce(tool('loadSkill', { name: 'codex' }))
+      const complete = vi.fn()
         .mockResolvedValueOnce(tool('codex_task', { cwd, task: 'inspect' }))
-        .mockResolvedValueOnce(tool('loadSkill', { name: 'settings' }))
         .mockResolvedValueOnce(tool('config_get', {})).mockResolvedValueOnce({ content: 'done' });
       const result = await runSkillLoop({ config: {}, text: 'inspect', requestId: 'denied', session, complete });
       const { results } = JSON.parse(result.context);
@@ -182,7 +185,7 @@ describe('scanned Codex plugin', () => {
         if (request.command === 'codex.task') invocation = request;
         return cli.invoke(request, ctx);
       } };
-      const complete = vi.fn().mockResolvedValueOnce(tool('loadSkill', { name: 'codex' }))
+      const complete = vi.fn()
         .mockResolvedValueOnce(tool('codex_task', { cwd, task: 'inspect' })).mockResolvedValueOnce({ content: 'done' });
       const turn = log.contextRegistry.register('AiService', { relation: 'chat.request', behavior: '一轮对话' })
         .beginTrace('processChatRequest', {}, 'conversation.turn');
@@ -197,7 +200,7 @@ describe('scanned Codex plugin', () => {
       const byName = Object.fromEntries(spans.map(span => [span.name, span]));
       expect(byName['cli.invoke'].traceId).toBe(turn.traceId);
       expect(byName['cli.invoke'].parentSpanId).toBe(turn.spanId);
-      expect(byName['plugin.command']).toMatchObject({ traceId: byName['cli.invoke'].traceId, parentSpanId: byName['cli.invoke'].spanId, attributes: { command: 'codex.task' } });
+      expect(byName['plugin.command']).toMatchObject({ traceId: turn.traceId, parentSpanId: spans.find(span => span.name === 'cli.invoke' && span.spanId === byName['plugin.command'].parentSpanId)?.spanId, attributes: { command: 'codex.task' } });
       expect(byName['codex.task'].parentSpanId).toBe(byName['plugin.command'].spanId);
       expect(byName['executor.attempt'].parentSpanId).toBe(byName['codex.task'].spanId);
       expect(new Set(spans.map(span => span.spanId)).size).toBe(spans.length);

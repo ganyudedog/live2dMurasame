@@ -1,3 +1,4 @@
+import type { ParsedSentence } from '../modules/llm/domain/replyParser';
 import type { ReminderToolRequest } from '../modules/reminders/reminderPlan';
 import { imageStats } from '../../../../../shared/ai/turnImages.js';
 import { computed, makeObservable, observable, reaction, runInAction, type IReactionDisposer } from 'mobx';
@@ -11,8 +12,10 @@ import type { StateBusService } from '@app/shared/state-bus/StateBusService';
 import type { Disposable } from '@app/modules/plugin';
 import type { TextAiInput, TextAiResponse, TextAiResult } from '../textChannel';
 import type { AiDialogueEvent, AiActionEvent } from '../types';
+import { ConversationInbox, type ConversationInboxItem } from '../modules/llm/infrastructure/ConversationInbox';
 
 export class AiService {
+  readonly conversationInbox = new ConversationInbox();
   processing = false;
   activeRequestId: string | null = null;
   lastError: string | null = null;
@@ -32,6 +35,10 @@ export class AiService {
   private activeDisplayText = '';
   private readonly asrSubscriptions: Array<() => void> = [];
   private reminderSink: ((request: ReminderToolRequest) => Promise<unknown> | unknown) | null = null;
+  private readonly inboxItems = new Map<string, ConversationInboxItem>();
+  private readonly pendingRequests = new Map<string, ChatRequest>();
+  private readonly completedTextResponses = new Map<string, TextAiResponse>();
+  private readonly finalTextStatuses = new Map<string, TextAiResponse['status']>();
   readonly llm: LlmService;
   readonly tts: TtsService;
   readonly asr: AsrService;
@@ -48,6 +55,12 @@ export class AiService {
     this.stateBus = stateBus;
     this.log = log;
     this.llm = llm;
+    this.llm.bindParentReply?.(async (id, sentences) => {
+      const text = sentences.map(sentence => sentence.displayText).join('\n');
+      await this.deliverParentReply(sentences, id);
+      this.stateBus.publishChatResponse({ id, displayText: text, status: 'done', updatedAt: Date.now(), error: null });
+      this.emitTextResponse({ requestId: id, text, status: 'done' });
+    });
     this.tts = tts;
     this.asr = asr;
 
@@ -79,7 +92,7 @@ export class AiService {
       onCue: (text, at) => {
         void this.processChatRequest({
           id: `presence_${at.toString(36)}`, text, source: 'presence', status: 'pending', createdAt: at,
-        });
+        }).catch(() => undefined);
       },
       onStartFailed: () => this.stateBus.setPresenceEnabled(false),
     });
@@ -88,16 +101,17 @@ export class AiService {
         () => this.stateBus.chatRequest,
         (request) => {
           if (!request || request.source !== 'text' || request.status !== 'pending' || (!request.text.trim() && !request.images?.length)) return;
-          void this.processChatRequest(request);
+          void this.processChatRequest(request).catch(() => undefined);
         },
       ),
     );
+    void this.restorePendingRequests();
     this.asrSubscriptions.push(
       this.asr.onSpeechStart(() => {
         this.llm.notePresenceInteraction();
         this.cancel('barge-in');
       }),
-      this.asr.onFinal((request) => { void this.processChatRequest(request); }),
+      this.asr.onFinal((request) => { void this.processChatRequest(request).catch(() => undefined); }),
     );
     const context = this.log.contextRegistry.register('AiService', {
       relation: 'lifecycle',
@@ -120,40 +134,44 @@ export class AiService {
     return { requestId, conversationId: input.conversationId, accepted: true };
   }
 
+  submitInboxItem(item: ConversationInboxItem): TextAiResult {
+    const requestId = item.requestId;
+    const completed = this.completedTextResponses.get(requestId);
+    if (completed) {
+      queueMicrotask(() => this.emitTextResponse(completed));
+      return { requestId, conversationId: item.conversationId, accepted: true };
+    }
+    this.inboxItems.set(requestId, item);
+    this.stateBus.publishChatRequest({ id: requestId, text: item.body, source: 'text', status: 'pending', createdAt: Date.now() });
+    return { requestId, conversationId: item.conversationId, accepted: true };
+  }
+
   onTextResponse(listener: (response: TextAiResponse) => void): Disposable {
     this.responseListeners.add(listener);
     return () => this.responseListeners.delete(listener);
   }
 
-  async generateReminder(task: string, id: string, signal: AbortSignal) {
-    const context = this.log.contextRegistry.register('AiService', { relation: 'reminder', params: { id }, behavior: '到期生成提醒内容' });
-    const trace = context.beginTrace('generateReminder');
-    try {
-      const config = this.stateBus.chatConfig;
-      const result = await this.llm.ask(task, { model: config.model, apiKey: config.apiKey, baseURL: config.baseURL,
-        reasoningEffort: config.reasoningEffort, requestId: id, signal, trace });
-      if (!result.ok || !result.reply?.display_text?.trim()) throw Error(result.error ?? '未生成提醒正文');
-      trace.end({ id });
-      return { sentence: result.reply.display_text, speakText: result.reply.speak_text };
-    } catch (error) {
-      trace.fail('生成提醒失败', { id }, error);
-      throw error;
-    } finally { context.dispose(); }
+  async deliverReminder(text: string, reminderId: string, speakText?: string): Promise<void> {
+    return this.deliverParentReply([{ sentenceIndex: 0, displayText: text, speakText: speakText ?? '' }], reminderId);
   }
 
-  async deliverReminder(text: string, reminderId: string, speakText?: string): Promise<void> {
-    if (this.disposed || !this.ownsConversationRuntime || !text.trim()) throw new Error('桌面提醒不可用');
-    while (!this.disposed && (this.processing || this.tts.playbackEvent?.state === 'started')) await new Promise((resolve) => setTimeout(resolve, 100));
-    if (this.disposed) throw new Error('桌面提醒不可用');
-    const conversationId = reminderId;
-    const consumer = speakText ? this.tts.createDispatcher(conversationId) : null;
+  private async deliverParentReply(sentences: ParsedSentence[], conversationId: string): Promise<void> {
+    if (this.disposed || !this.ownsConversationRuntime || !sentences.some(sentence => sentence.displayText.trim())) throw new Error('桌面回复不可用');
+    while (!this.disposed && (this.processing || this.tts.playbackEvent?.state === 'started')) await new Promise(resolve => setTimeout(resolve, 100));
+    if (this.disposed) throw new Error('桌面回复不可用');
+    const consumer = sentences.some(sentence => sentence.speakText) ? this.tts.createDispatcher(conversationId) : null;
     this.emitDialogue({ type: 'started', conversationId });
-    this.emitDialogue({ type: 'sentence', conversationId, requestId: `${conversationId}_s0`, text, hasSpeech: Boolean(consumer) });
-    if (speakText) consumer?.submit(speakText, text, 0);
+    for (const sentence of sentences) {
+      const requestId = `${conversationId}_s${sentence.sentenceIndex}`;
+      const hasSpeech = Boolean(consumer && sentence.speakText);
+      this.emitDialogue({ type: 'sentence', conversationId, requestId, text: sentence.displayText, hasSpeech });
+      if (hasSpeech) consumer!.submit(sentence.speakText, sentence.displayText, sentence.sentenceIndex);
+      if (sentence.actionIntent) this.emitAction({ conversationId, requestId, hasSpeech, intent: sentence.actionIntent });
+    }
     this.emitDialogue({ type: 'completed', conversationId });
     try {
       await consumer?.wait();
-      if (consumer && !consumer.summary().completed) throw new Error('桌面提醒语音未完成');
+      if (consumer && !consumer.summary().completed) throw new Error('桌面回复语音未完成');
     } finally { consumer?.stop(); }
   }
 
@@ -173,14 +191,59 @@ export class AiService {
   }
 
   async processChatRequest(input: ChatRequest): Promise<void> {
-    if (this.disposed || !this.ownsConversationRuntime || input.id === this.lastConversationId) return;
+    if (this.disposed || !this.ownsConversationRuntime) return;
+    this.pendingRequests.set(input.id, input);
+    const persisted = this.savePendingRequests();
+    if (persisted) await persisted;
+    const item = this.inboxItems.get(input.id) ?? {
+      kind: 'user' as const, requestId: input.id, source: 'local', channelKey: 'desktop',
+      conversationId: 'desktop', isOwner: true, body: input.text,
+      ...(input.images?.length ? { images: [...input.images] } : {}),
+    };
+    const completion = this.conversationInbox.enqueue(item, async () => {
+      await this.processChatRequestNow(input, item);
+      if (item.kind === 'task' && this.finalTextStatuses.get(input.id) !== 'done') {
+        throw new Error(`任务回报没有生成可交付的回复（${this.finalTextStatuses.get(input.id) ?? '无终态'}）`);
+      }
+    });
+    return completion.finally(async () => {
+      if (!this.disposed) { this.pendingRequests.delete(input.id); await this.savePendingRequests(); }
+      if (this.inboxItems.get(input.id) === item) this.inboxItems.delete(input.id);
+      this.finalTextStatuses.delete(input.id);
+    });
+  }
+
+  private async restorePendingRequests(): Promise<void> {
+    const store = globalThis.window?.PluginStorageAPI;
+    const saved = store?.get ? await store.get('kernel.inbox', 'desktop') : undefined;
+    const fallback = typeof localStorage === 'undefined' ? null : localStorage.getItem('live2d.desktop.inbox');
+    for (const request of (saved ?? (fallback ? JSON.parse(fallback) : [])) as ChatRequest[]) {
+      void this.processChatRequest(request).catch(() => undefined);
+    }
+  }
+
+  private savePendingRequests(): Promise<void> | void {
+    const records = [...this.pendingRequests.values()];
+    const store = globalThis.window?.PluginStorageAPI;
+    if (store?.set) return store.set('kernel.inbox', 'desktop', records);
+    else if (typeof localStorage !== 'undefined') localStorage.setItem('live2d.desktop.inbox', JSON.stringify(records));
+  }
+
+  async consumeDesktop(item: ConversationInboxItem, signal: AbortSignal) {
+    const text = await this.processChatRequestNow({ id: item.requestId, source: 'presence', text: item.body,
+      createdAt: Date.now(), status: 'processing' }, item, signal);
+    if (!text?.trim()) throw Error('未生成提醒正文');
+    return text;
+  }
+
+  private async processChatRequestNow(input: ChatRequest, item: ConversationInboxItem, signal?: AbortSignal): Promise<string | undefined> {
+    const kind = item.kind;
+    signal?.throwIfAborted();
+    if (this.disposed || !this.ownsConversationRuntime || (input.id === this.lastConversationId && kind !== 'task')) return;
     const { images, ...request } = input;
     const stats = imageStats(images);
     if (images?.length && !request.text.trim()) request.text = `[附有 ${images.length} 张图片]`;
     if (request.source !== 'presence') this.llm.notePresenceInteraction();
-    if (this.processing) {
-      this.cancel('superseded-by-new-request');
-    }
     const controller = new AbortController();
     this.activeController = controller;
     this.activeRequest = request;
@@ -232,15 +295,16 @@ export class AiService {
     };
 
     try {
-      const presence = request.source === 'presence';
+      const presence = request.source === 'presence' && kind !== 'reminder';
       trace.record('llm.ask', { requestId: request.id });
       const result = await this.llm.ask(request.text.trim(), {
         requestId: request.id,
+        inboxItem: item,
         receivedAt: request.createdAt,
         trace,
         images,
         cue: presence,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         reminderChannel: { kind: 'desktop', onReminder: (plan) => {
           if (!this.reminderSink) throw new Error('提醒运行时不可用');
           return this.reminderSink(plan);
@@ -299,6 +363,7 @@ export class AiService {
       }
 
       const finalDisplay = accumulatedDisplay || result.reply?.display_text?.trim() || '';
+      signal?.throwIfAborted();
       if (!displayedSentences.size) prepareDisplay(0, finalDisplay, Boolean(result.reply?.speak_text));
       if (!submittedSpeech.size && result.reply?.speak_text) submitSpeech(0, result.reply.speak_text, finalDisplay);
       if (!completeSentences && result.reply?.action_intent) this.emitAction({
@@ -319,6 +384,7 @@ export class AiService {
       // or reading completion before releasing text and actions.
       if (isCurrent()) this.emitDialogue({ type: 'completed', conversationId: request.id });
       await consumer.wait();
+      if (kind === 'reminder' && submittedSpeech.size && !consumer.summary().completed) throw Error('桌面回复语音未完成');
       trace.end({
         requestId: request.id,
         responseLength: finalDisplay.length,
@@ -326,6 +392,7 @@ export class AiService {
           ...(submittedSpeech.size ? {} : { notSubmittedReason: 'missing-speak-text' }),
         },
       });
+      return finalDisplay;
     } catch (error) {
       if (!isCurrent()) {
         trace.end({ requestId: request.id, status: 'cancelled' });
@@ -420,6 +487,8 @@ export class AiService {
   }
 
   private emitTextResponse(response: TextAiResponse): void {
+    if (response.status === 'done') this.completedTextResponses.set(response.requestId, response);
+    if (response.status !== 'streaming') this.finalTextStatuses.set(response.requestId, response.status);
     this.responseListeners.forEach((listener) => listener(response));
   }
 

@@ -1,0 +1,319 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
+import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
+import { PiConversation, convertPiMessages, type Settlement } from '../src/app/modules/ai/modules/llm/infrastructure/PiConversation';
+
+const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const message = (content: AssistantMessage['content']): AssistantMessage => ({ role: 'assistant', content, api: 'openai-completions',
+  provider: 'configured', model: 'fixture', stopReason: content.some(part => part.type === 'toolCall') ? 'toolUse' : 'stop', usage, timestamp: Date.now() });
+const text = (value: string) => message([{ type: 'text', text: value }]);
+const complete = (value: AssistantMessage) => { const stream = new AssistantMessageEventStream(); stream.push({ type: 'done', reason: value.stopReason as 'stop', message: value }); return stream; };
+const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
+const catalog = [
+  { name: 'memory.history', audience: 'core', skill: 'memory', description: 'history', parameters: { type: 'object', properties: {} } },
+  { name: 'pi.read', audience: 'skill', skill: 'files', description: 'read', parameters: { type: 'object', properties: {} } },
+];
+function setup(stream: StreamFn) {
+  const invoke = vi.fn(async request => request.command === 'commands.list' ? catalog : { result: 'read' });
+  const spans = vi.fn(async () => {});
+  const session = { invoke, close: vi.fn(async () => {}), recordSpan: spans };
+  const runtime = new PiConversation(crypto.randomUUID(), stream);
+  const deliver = vi.fn(async () => {});
+  const turn = { requestId: 'one', text: '开始任务', persona: '角色人设', config: { model: 'fixture', apiKey: 'test' },
+    openSession: async () => session as never, deliver, trace: { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) } };
+  return { runtime, turn, deliver, invoke, spans };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe('Pi conversation dispatch and settlement', () => {
+  it('rebuilds the latest ten turns from the scoped history and deduplicates requests', async () => {
+    const stream = vi.fn<StreamFn>((_model, context) => {
+      expect(JSON.stringify(context.messages)).toContain('角色人设');
+      return complete(text('父正文'));
+    });
+    const { runtime, turn, invoke } = setup(stream);
+    invoke.mockImplementation(async request => request.command === 'commands.list' ? catalog : {
+      turns: Array.from({ length: 11 }, (_, i) => ({ date: '2026-12-12', time: '12:00', userText: `历史-${i}.`, assistantText: '归档回复' })),
+    } as never);
+    expect(await runtime.run(turn)).toMatchObject({ text: '父正文' });
+    expect(await runtime.run(turn)).toMatchObject({ text: '父正文' });
+    expect(stream).toHaveBeenCalledOnce();
+    await runtime.run({ ...turn, requestId: 'two', text: '接着说' });
+    expect(runtime.agent.state.messages.filter(item => item.role === 'user')).toHaveLength(11);
+    expect(JSON.stringify(runtime.agent.state.messages)).not.toContain('历史-0.');
+    expect(JSON.stringify(runtime.agent.state.messages)).not.toContain('开始任务');
+    runtime.dispose();
+  });
+  it('returns child identity immediately, keeps child prose private and follows up with parent prose', async () => {
+    const release = deferred();
+    let delegated = false;
+    const snapshots: string[] = [];
+    const stream: StreamFn = async (_model, context) => {
+      snapshots.push(JSON.stringify(context.messages));
+      const child = JSON.stringify(context.messages).includes('最终文本作为结算数据');
+      if (child) { await release.promise; return complete(text('子内部结果')); }
+      const settlement = JSON.stringify(context.messages).includes('子内部结果');
+      if (settlement) return complete(text('父确认任务完成'));
+      if (!delegated) { delegated = true; return complete(message([{ type: 'toolCall', id: 'dispatch-one', name: 'delegate_skill', arguments: { task: '执行任务' } }])); }
+      return complete(text('父已开始处理'));
+    };
+    const { runtime, turn, deliver, spans } = setup(stream);
+    const result = await runtime.run(turn);
+    expect(result.text).toBe('父已开始处理');
+    const child = runtime.agent.state.messages.find(item => item.role === 'toolResult');
+    expect(JSON.stringify(child)).toContain('childId');
+    expect(deliver).not.toHaveBeenCalled();
+    release.resolve();
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.any(String), '父确认任务完成', expect.objectContaining({ requestId: 'one' })));
+    expect(snapshots.some(snapshot => snapshot.includes('settlements') && snapshot.includes('completed'))).toBe(true);
+    expect(spans).toHaveBeenCalledWith(expect.objectContaining({ name: 'agent.child', traceId: turn.trace.traceId, parentSpanId: turn.trace.spanId }));
+    expect(deliver.mock.calls.flat()).not.toContain('子内部结果');
+    runtime.dispose();
+  });
+  it('uses steer for a child completing while its parent is busy', async () => {
+    const parentReply = deferred();
+    const childReply = deferred();
+    let delegated = false;
+    let replied = false;
+    const stream: StreamFn = async (_model, context) => {
+      if (JSON.stringify(context.messages).includes('最终文本作为结算数据')) { await childReply.promise; return complete(text('子完成')); }
+      if (!delegated) { delegated = true; return complete(message([{ type: 'toolCall', id: 'dispatch', name: 'delegate_skill', arguments: { task: '任务' } }])); }
+      if (!replied) { replied = true; await parentReply.promise; return complete(text('父处理中')); }
+      expect(JSON.stringify(context.messages)).toContain('子完成');
+      return complete(text('父总结完成'));
+    };
+    const { runtime, turn, deliver } = setup(stream);
+    const steer = vi.spyOn(runtime.agent, 'steer');
+    const run = runtime.run(turn);
+    await vi.waitFor(() => expect(replied).toBe(true));
+    childReply.resolve();
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce());
+    parentReply.resolve();
+    expect((await run).text).toBe('父处理中\n父总结完成');
+    expect(deliver).not.toHaveBeenCalled();
+    runtime.dispose();
+  });
+  it('waits for readiness before submitting and runs a pending request once', async () => {
+    const stream = vi.fn<StreamFn>(() => complete(text('已回复')));
+    const { runtime, turn } = setup(stream);
+    const session = await turn.openSession();
+    const openSession = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(session);
+    const result = runtime.run({ ...turn, openSession });
+    await Promise.resolve();
+    expect(stream).not.toHaveBeenCalled();
+    expect((await result).text).toBe('已回复');
+    expect(stream).toHaveBeenCalledOnce();
+    runtime.dispose();
+  });
+  it('retains completed reply and deduplication after reloading the parent record', async () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key), setItem: (key: string, value: string) => values.set(key, value) });
+    const stream = vi.fn<StreamFn>(() => complete(text('缓存正文')));
+    const { turn } = setup(stream);
+    let cached: unknown;
+    const session = await turn.openSession();
+    turn.openSession = async () => Object.assign(session as object, {
+      claim: async () => ({ cached }), finish: async (_id: string, result: unknown) => { cached = result; },
+    }) as never;
+    const first = new PiConversation('restore', stream);
+    await first.run(turn); first.dispose();
+    expect(values.size).toBe(0);
+    const restored = new PiConversation('restore', stream);
+    expect((await restored.run(turn)).text).toBe('缓存正文');
+    expect(stream).toHaveBeenCalledOnce();
+    await expect(restored.run({ ...turn, text: '变化的正文' })).rejects.toThrow('requestId');
+    restored.dispose();
+  });
+  it.each([false, true])('uses Pi default scheduling for a child batch (mutations=%s)', async mutations => {
+    const readGate = deferred();
+    const calls: string[] = [];
+    let parentStep = 0;
+    let childStep = 0;
+    const stream: StreamFn = (_model, context) => {
+      if (JSON.stringify(context.messages).includes('最终文本作为结算数据')) {
+        if (childStep++) return complete(text('子已执行'));
+        return complete(message([
+          { type: 'toolCall', id: 'read-a', name: 'read', arguments: { path: 'a' } },
+          { type: 'toolCall', id: 'read-b', name: 'read', arguments: { path: 'b' } },
+          ...(mutations ? [
+            { type: 'toolCall' as const, id: 'edit', name: 'edit', arguments: {} },
+            { type: 'toolCall' as const, id: 'write', name: 'write', arguments: {} },
+          ] : []),
+        ]));
+      }
+      if (!parentStep++) return complete(message([{ type: 'toolCall', id: 'dispatch', name: 'delegate_skill', arguments: { task: '处理文件' } }]));
+      return complete(text('父回复'));
+    };
+    const { runtime, turn } = setup(stream);
+    const tools = ['read', 'edit', 'write'].map(name => ({ name: `pi.${name}`, skill: 'files', description: name,
+      parameters: { type: 'object', properties: { path: { type: 'string' } } }, executionMode: name === 'read' ? 'parallel' : 'sequential' }));
+    const session = { close: async () => {}, invoke: async (request: { command: string; args: { path?: string } }) => {
+      if (request.command === 'commands.list') return tools;
+      const name = request.command + (request.args.path ?? ''); calls.push(name);
+      if (request.command === 'pi.read') await readGate.promise;
+      calls.push(name + ':done'); return 'ok';
+    } };
+    await runtime.run({ ...turn, openSession: async () => session as never });
+    await vi.waitFor(() => expect(calls).toEqual(mutations ? ['pi.reada'] : ['pi.reada', 'pi.readb']));
+    readGate.resolve();
+    await vi.waitFor(() => expect(calls).toContain(mutations ? 'pi.write:done' : 'pi.readb:done'));
+    if (mutations) {
+      expect(calls.indexOf('pi.readb')).toBeGreaterThan(calls.indexOf('pi.reada:done'));
+      expect(calls.indexOf('pi.write')).toBeGreaterThan(calls.indexOf('pi.edit:done'));
+    }
+    runtime.dispose();
+  });
+  it('recovers an unaccepted external settlement without appending it again', async () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key), setItem: (key: string, value: string) => values.set(key, value) });
+    let attempts = 0;
+    const stream: StreamFn = () => {
+      if (!attempts++) throw new Error('model temporarily unavailable');
+      return complete(text('父确认外部任务失败'));
+    };
+    const { turn } = setup(stream);
+    const report = { ...turn, requestId: 'report', text: '', settlement: { role: 'settlement' as const,
+      id: 'report', taskId: 'task-1', status: 'failed' as const, text: '执行失败', timestamp: 0 } };
+    const first = new PiConversation('external-recovery', stream);
+    await expect(first.run(report)).rejects.toThrow('temporarily unavailable');
+    first.dispose();
+    const restored = new PiConversation('external-recovery', stream);
+    expect((await restored.run(report)).text).toBe('父确认外部任务失败');
+    expect(restored.agent.state.messages.filter(message => message.role === 'settlement')).toHaveLength(1);
+    restored.dispose();
+  });
+  it('starts two independent outcome tickets concurrently and returns distinct child identities', async () => {
+    const release = deferred();
+    const started: string[] = [];
+    let delegated = false;
+    const stream: StreamFn = async (_model, context) => {
+      if (JSON.stringify(context.messages).includes('最终文本作为结算数据')) {
+        started.push(JSON.stringify(context.messages));
+        await release.promise;
+        return complete(text('已得到结果'));
+      }
+      if (!delegated) {
+        delegated = true;
+        return complete(message(['查询甲的状态', '查询乙的状态'].map((task, index) => ({
+          type: 'toolCall', id: `dispatch-${index}`, name: 'delegate_skill', arguments: { task },
+        }))));
+      }
+      return complete(text('父回复'));
+    };
+    const { runtime, turn } = setup(stream);
+    try {
+      await runtime.run(turn);
+      await vi.waitFor(() => expect(started).toHaveLength(2));
+      const receipts = runtime.agent.state.messages.flatMap(item => item.role === 'toolResult'
+        ? item.content.flatMap(part => part.type === 'text' ? [JSON.parse(part.text)] : []) : []);
+      expect(receipts).toEqual([expect.objectContaining({ status: 'running' }), expect.objectContaining({ status: 'running' })]);
+      expect(new Set(receipts.map(item => item.childId)).size).toBe(2);
+    } finally { runtime.dispose(); release.resolve(); }
+  });
+  it('refreshes old persisted dispatch descriptions without leaking a former child catalog', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => store.get(key), setItem: (key: string, value: string) => store.set(key, value) });
+    store.set('live2d.pi.conversation.old-dispatch', JSON.stringify({ submitted: {}, children: [], messages: [
+      { role: 'system', content: '旧人设', timestamp: 0 },
+      { role: 'system', content: '', timestamp: 1, toolsAdded: [{ name: 'delegate_skill', description: 'web.search set_reminder 旧插件说明', parameters: { type: 'object' } }] },
+    ] }));
+    const stream: StreamFn = (_model, context) => {
+      expect(JSON.stringify(context.messages)).not.toContain('web.search');
+      expect(JSON.stringify(context.messages)).not.toContain('set_reminder');
+      expect(JSON.stringify(context.messages)).not.toContain('旧插件说明');
+      expect(JSON.stringify(context.messages)).toContain('互不依赖');
+      return complete(text('回复'));
+    };
+    const { turn, runtime: unused } = setup(stream); unused.dispose();
+    const runtime = new PiConversation('old-dispatch', stream);
+    try { expect((await runtime.run(turn)).text).toBe('回复'); } finally { runtime.dispose(); }
+  });
+  it('associates out-of-order settlements with each original tool result without modifying the persona or raw history', () => {
+    const calls = message([
+      { type: 'toolCall', id: 'call-old', name: 'delegate_skill', arguments: { task: '旧任务' } },
+      { type: 'toolCall', id: 'call-new', name: 'delegate_skill', arguments: { task: '新任务' } },
+    ]);
+    const receipt = (id: string, childId: string): AgentMessage => ({ role: 'toolResult', toolCallId: id, toolName: 'delegate_skill',
+      content: [{ type: 'text', text: JSON.stringify({ childId, status: 'running' }) }], isError: false, timestamp: 1 });
+    const newer: Settlement = { role: 'settlement', id: 'new-result', childId: '5bcd7fd3', toolCallId: 'call-new', status: 'completed', text: '新任务的实际结果', timestamp: 4 };
+    const older: Settlement = { role: 'settlement', id: 'old-result', childId: 'fc89e1bc', status: 'failed', text: '旧任务执行失败', timestamp: 5 };
+    const transcript: AgentMessage[] = [{ role: 'system', content: '角色卡保持原样', timestamp: 0 }, calls,
+      receipt('call-old', 'fc89e1bc'), receipt('call-new', '5bcd7fd3'), text('还在处理'), newer, older, newer];
+    const before = JSON.stringify(transcript);
+    const output = convertPiMessages(transcript);
+    expect(JSON.stringify(transcript)).toBe(before);
+    expect(output.filter(item => item.role === 'system')).toEqual([transcript[0]]);
+    expect(output.filter(item => item.role === 'user')).toEqual([]);
+    const results = output.filter(item => item.role === 'toolResult');
+    expect(results).toHaveLength(2);
+    const values = results.map(item => JSON.parse(item.content.filter(part => part.type === 'text').map(part => part.text).join('')));
+    expect(values[0]).toMatchObject({ childId: 'fc89e1bc', status: 'failed', settlements: [{ detail: '旧任务执行失败' }] });
+    expect(values[1]).toMatchObject({ childId: '5bcd7fd3', status: 'completed', initialReceipt: { status: 'running' }, settlements: [{ detail: '新任务的实际结果' }] });
+    expect(values[1].settlements).toHaveLength(1);
+    expect(results[0].isError).toBe(true);
+    expect(results[1].isError).toBe(false);
+  });
+
+  it('keeps a child settlement pending if its original dispatch cannot be identified', async () => {
+    const stream = vi.fn<StreamFn>(() => complete(text('不应该生成')));
+    const { runtime, turn } = setup(stream);
+    await expect(runtime.run({ ...turn, settlement: { role: 'settlement', id: 'orphan', childId: 'missing',
+      toolCallId: 'missing-call', status: 'completed', text: '没有对应派工单', timestamp: 1 } })).rejects.toThrow('缺少对应');
+    expect(stream).not.toHaveBeenCalled();
+    runtime.dispose();
+  });
+
+  it('joins a child settlement to a restored legacy receipt that has no stored toolCallId', async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+    const pending = { role: 'toolResult' as const, toolCallId: 'legacy-call', toolName: 'delegate_skill',
+      content: [{ type: 'text' as const, text: JSON.stringify({ childId: 'legacy-child', status: 'running' }) }], isError: false, timestamp: 1 };
+    storage.set('live2d.pi.conversation.legacy', JSON.stringify({ submitted: {}, children: [{ id: 'legacy-child', status: 'completed' }], messages: [
+      { role: 'system', content: '旧角色卡', timestamp: 0 },
+      message([{ type: 'toolCall', id: 'legacy-call', name: 'delegate_skill', arguments: { task: '查结果' } }]), pending, text('正在处理'),
+    ] }));
+    const stream: StreamFn = (_model, context) => {
+      const result = context.messages.find(item => item.role === 'toolResult');
+      expect(JSON.stringify(result)).toContain('真实完成结果');
+      expect(JSON.stringify(context.messages.filter(item => item.role === 'system'))).not.toContain('真实完成结果');
+      return complete(text('根据结果回复'));
+    };
+    const { turn, runtime: unused } = setup(stream); unused.dispose();
+    const runtime = new PiConversation('legacy', stream);
+    try {
+      expect((await runtime.run({ ...turn, requestId: 'child:legacy-child', text: '', settlement: { role: 'settlement', id: 'legacy-child',
+        childId: 'legacy-child', status: 'completed', text: '真实完成结果', timestamp: 2 } })).text).toBe('根据结果回复');
+    } finally { runtime.dispose(); }
+  });
+  it('attaches an external terminal report to its dispatch even after the child summary was consumed', async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+    storage.set('live2d.pi.conversation.external-linked', JSON.stringify({ submitted: {}, children: [
+      { id: 'old-child', toolCallId: 'old-call', taskIds: ['same-task'], status: 'completed', consumedBy: 'old-origin' },
+      { id: 'new-child', toolCallId: 'new-call', taskIds: ['same-task'], status: 'completed', consumedBy: 'new-origin' },
+    ], messages: [
+      { role: 'system', content: '原角色卡', timestamp: 0 },
+      message([{ type: 'toolCall', id: 'old-call', name: 'delegate_skill', arguments: { task: '先前任务' } },
+        { type: 'toolCall', id: 'new-call', name: 'delegate_skill', arguments: { task: '继续任务' } }]),
+      ...[['old-call', 'old-child'], ['new-call', 'new-child']].map(([toolCallId, childId]) => ({ role: 'toolResult', toolCallId, toolName: 'delegate_skill',
+        content: [{ type: 'text', text: JSON.stringify({ childId, status: 'running' }) }], isError: false, timestamp: 1 })),
+      text('任务仍在执行'),
+    ] }));
+    const stream: StreamFn = (_model, context) => {
+      const results = context.messages.filter(item => item.role === 'toolResult');
+      expect(JSON.stringify(results[0])).not.toContain('后台失败详情');
+      expect(JSON.stringify(results[1])).toContain('后台失败详情');
+      expect(JSON.stringify(context.messages.filter(item => item.role === 'system'))).not.toContain('后台失败详情');
+      return complete(text('外部任务失败'));
+    };
+    const { turn, runtime: unused } = setup(stream); unused.dispose();
+    const runtime = new PiConversation('external-linked', stream);
+    try {
+      const result = await runtime.run({ ...turn, requestId: 'report-final', text: '', settlement: { role: 'settlement', id: 'report-final',
+        taskId: 'same-task', childId: 'new-child', status: 'failed', text: '后台失败详情', timestamp: 2 } });
+      expect(result.text).toBe('外部任务失败');
+      expect(runtime.agent.state.messages.filter(item => item.role === 'settlement')).toHaveLength(1);
+    } finally { runtime.dispose(); }
+  });
+});

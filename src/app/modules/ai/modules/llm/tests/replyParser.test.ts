@@ -17,6 +17,19 @@ describe('complete reply parsing', () => {
     '{"sentences":[]}', '{"sentences":[{"speak_text":"voice"}]}', '{"sentences":[null]}'])('rejects %s', raw => {
     expect(() => parseStage2Reply(raw)).toThrow();
   });
+  it('accepts delegate-only JSON with an empty reply and separates mixed fields at every chunk boundary', () => {
+    const delegated = { delegate: [{ task: '查一下包含 \"sentences\" 的资料' }] };
+    expect(parseStage2Reply(JSON.stringify(delegated)).display_text).toBe('');
+    expect(new SentenceStreamParser().push(JSON.stringify(delegated))).toEqual([]);
+    const source = JSON.stringify({ ...delegated, queries: [{ command: 'memory.history', args: { query: '} [ \"' } }],
+      sentences: [{ speak_text: '声', display_text: '回复' }] });
+    const expected = new SentenceStreamParser().push(JSON.stringify({ sentences: [{ speak_text: '声', display_text: '回复' }] }));
+    for (let split = 0; split <= source.length; split++) {
+      const parser = new SentenceStreamParser();
+      expect([...parser.push(source.slice(0, split)), ...parser.push(source.slice(split))]).toEqual(expected);
+    }
+  });
+
   it('reports closed speech, closed translation and completed sentence separately with one id', () => {
     const parser = new SentenceStreamParser();
     expect(parser.push('{"sentences":[{"speak_text":"Japanese","display_text":"Chi')).toEqual([

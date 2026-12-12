@@ -80,7 +80,7 @@ export function openServer(cwd, onMessage, onClose) {
   } };
 }
 
-const instructions = '普通聊天不派工。询问进度或追问为何没有回复，只用 status。首次明确派工用 run，续做用 continue 和已有任务 ID。若线程占用导致未启动，只有用户明确要求重试时才用 continue，省略 task 即重试原指令。只有用户明确要求另开独立线程才用 new。接到 queued 或 running 就结束本轮，完成由原渠道主动回报。同轮不得重复提交。需要审批时等待用户明确决定，再传 taskId、approvalId 和 decision。只有用户明确同意才 trust。';
+const instructions = '输入是已经确定的派工，不是普通聊天，也不要改写成对用户的回复。询问进度或追问为何没有回复，只用 status。首次执行用 run，续做用 continue 和已有任务 ID。若线程占用导致未启动，只有派工明确要求重试时才用 continue，省略 task 即重试原指令。只有派工明确要求另开独立线程才用 new。接到 queued 或 running 就结束本轮，完成由原渠道主动回报。同轮不得重复提交。需要审批时等待明确决定，再传 taskId、approvalId 和 decision。只有明确同意才 trust。';
 const parameters = { type: 'object', additionalProperties: false, properties: {
   images: { type: 'array', items: { type: 'string' }, maxItems: 4 },
   cwd: { type: 'string' }, task: { type: 'string' }, taskId: { type: 'string' },
@@ -363,6 +363,7 @@ export function createService(connect = openServer, sleep = delay) {
     const already = rows.find(row => row.owner === owner && row.requests.includes(requestKey));
     if (already) return summary(already);
     if (!['continue', 'run', 'new'].includes(action)) throw new Error('Unknown action');
+    if (args.taskId && action !== 'continue') throw new Error('An explicit taskId must use action="continue"');
     imageStats(args.images);
     if (args.taskId && !candidates.length) throw new Error('Unknown task');
     if (action !== 'new' && candidates.length > 1) return { status: 'choose_task', tasks: candidates.map(summary) };
@@ -399,7 +400,15 @@ export function createService(connect = openServer, sleep = delay) {
     pump();
     return summary(row);
   }
-  return { activate, execute, dispose() {
+  return { activate, execute, list(context, taskId) {
+    const owner = context.principalId ?? context.owner ?? scopeKey(context);
+    return rows.filter(row => row.owner === owner && (!taskId || row.id === taskId)).map(row => ({
+      ...summary(row),
+      requestCount: row.requests?.length ?? 0,
+      source: row.route?.source,
+      conversationId: row.route?.conversationId,
+    }));
+  }, dispose() {
     stopped = true;
     clearTimeout(reportRetry);
     for (const job of live.values()) job.close?.();
@@ -409,6 +418,9 @@ export function createService(connect = openServer, sleep = delay) {
 let service;
 export function activate(host) { service ??= createService(); service.activate(host); process.once('exit', dispose); }
 export function dispose() { process.off('exit', dispose); service?.dispose(); service = undefined; }
-export const commands = [{ name: 'codex.task', skill: 'codex', description: 'Submit a background task, query its status, or continue an existing thread.', instructions, parameters,
-  journalExcludedArgs: ['images'], turnImageArgument: 'images',
+export const commands = [
+  { name: 'codex.tasks', audience: 'core', skill: 'codex', description: '读取当前主人的 Codex 任务状态，不启动任务。', parameters: { type: 'object', properties: { taskId: { type: 'string' } }, additionalProperties: false },
+    execute: (args, context) => service?.list(context, args.taskId) ?? [] },
+  { name: 'codex.task', skill: 'codex', description: 'Submit a background task, query its status, or continue an existing thread.', instructions, parameters,
+  journalExcludedArgs: ['images'], turnImageArgument: 'images', taskIdArgument: 'taskId',
   execute: (...args) => { if (!service) throw new Error('Plugin not active'); return service.execute(...args); } }];

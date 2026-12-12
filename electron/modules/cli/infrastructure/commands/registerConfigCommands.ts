@@ -100,6 +100,7 @@ export const registerConfigCommands = (cli: CliService, dependencies: ModelComma
     return { value: { tts: pick(configuration.tts, tts), bubble: configuration.bubble }, revision: fingerprint(config) };
   };
   cli.register('config.get', {
+    audience: 'skill',
     skill: 'settings',
     description: 'Read editable configuration and revision; credentials are excluded. model requires modelPath.',
     schema: readSchema,

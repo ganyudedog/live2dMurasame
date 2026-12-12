@@ -33,12 +33,12 @@ it('returns task-shaped plugin results as ordinary command results', async () =>
       close: async () => {}, invoke: (request) => cli.invoke(request, context),
     };
     const tool = (name: string, args: object) => ({ content: null, tool_calls: [{ type: 'function' as const, id: name, function: { name, arguments: JSON.stringify(args) } }] });
-    const complete = vi.fn().mockResolvedValueOnce(tool('loadSkill', { name: 'jobs' }))
+    const complete = vi.fn()
       .mockResolvedValueOnce(tool('jobs_start', {})).mockResolvedValueOnce({ content: 'accepted' });
     const result = await runSkillLoop({ config: {}, text: 'start job', requestId: 'request-1', session, complete });
     expect(result.context).toContain('job-1');
     expect(result.context).toContain('job-1');
-    expect(complete.mock.calls[0][1].map((tool: { function: { name: string } }) => tool.function.name)).not.toContain('jobs_start');
-    expect(JSON.stringify(complete.mock.calls[1][0])).toContain('Jobs are asynchronous.');
+    expect(complete.mock.calls[0][1].map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['jobs_start']);
+    expect(JSON.stringify(complete.mock.calls[0][0])).toContain('Jobs are asynchronous.');
   } finally { remove(); fs.rmSync(root, { recursive: true, force: true }); }
 });

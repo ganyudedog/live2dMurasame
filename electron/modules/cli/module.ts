@@ -6,14 +6,15 @@ import { JsonToolConversationRepository } from './infrastructure/JsonToolConvers
 import { PluginCliGrants } from './infrastructure/PluginCliGrants.js';
 import { CallStore } from './infrastructure/CallStore.js';
 import { CliService } from './service/CliService.js';
-import { registerShellCommands } from './infrastructure/commands/registerShellCommands.js';
+import { registerPiTools } from './infrastructure/commands/registerPiTools.js';
 import { registerConfigCommands } from './infrastructure/commands/registerConfigCommands.js';
+import { registerCoreQueryCommands } from './infrastructure/commands/registerCoreQueryCommands.js';
 import type { ModelCommandDependencies } from '../modelenv/application/updateModelConfiguration.js';
 import type { BackendLogService } from '../logging/BackendLogService.js';
 
 export interface CliModuleDependencies extends ModelCommandDependencies {
   directory: string;
-  /** Electron userData。shell.run 即使配了更大的可读目录，也不能读取这里。 */
+  /** Electron userData，所有文件和 PowerShell 操作都必须排除。 */
   protectedRoot: string;
   log: Pick<BackendLogService, 'lineage'>;
 }
@@ -37,10 +38,11 @@ export const createCliModule = ({ directory, protectedRoot, log, ...dependencies
   const environment = dependencies.live2dEnvironmentService;
   const grants = new PluginCliGrants(environment);
   const readShellRoots = () => normalizeShellReadRoots(shellReadRootsOf(dependencies.live2dEnvironmentService.root.settings));
-  const shellAccess = () => ({ roots: existingDirectories(readShellRoots()), denied: existingDirectories([protectedRoot]) });
+  const shellAccess = () => ({ roots: existingDirectories(readShellRoots()), denied: [...new Set([path.resolve(protectedRoot), ...existingDirectories([protectedRoot])])] });
   const conversations = new ToolConversationService(new JsonToolConversationRepository(path.join(directory, 'conversations')));
   const cli = new CliService(store, grants, conversations, log);
-  registerShellCommands(cli, shellAccess);
+  registerPiTools(cli, shellAccess);
   registerConfigCommands(cli, dependencies);
+  registerCoreQueryCommands(cli, dependencies, conversations);
   return { cli, dispose: () => store.collect() };
 };

@@ -29,7 +29,8 @@ describe('runtime CLI registration', () => {
         skill: 'notes',
         description: 'Save a note',
         instructions: '先确认内容。',
-        parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+        taskIdArgument: 'taskId',
+        parameters: { type: 'object', properties: { text: { type: 'string' }, taskId: { type: 'string' } }, required: ['text'], additionalProperties: false },
         execute: (args, _context, _id, host) => { host.storage.set('note', args.text); return { saved: host.storage.get('note'), hostFields: Object.keys(host).sort() }; },
       }];
     `);
@@ -41,7 +42,7 @@ describe('runtime CLI registration', () => {
     storage.set('other-plugin', 'note', 'private');
     const remove = await registerRuntimeCli(cli, root, { error: () => {}, open: () => ({ traceId: '', event() {} }) }, storage);
     const listed = cli.list(context);
-    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: 'notes', instructions: '先确认内容。' });
+    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: 'notes', instructions: '先确认内容。', taskIdArgument: 'taskId' });
     await expect(cli.invoke({
       invocationId: 'notes-1', issuedAt: Date.now(), command: 'notes.add', args: { text: 'hello' },
     }, context)).resolves.toEqual({ saved: 'hello', hostFields: ['captureReturnRoute', 'invoke', 'publishResult', 'report', 'storage'] });

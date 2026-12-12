@@ -18,6 +18,21 @@ describe('LLM-backed memory consolidation', () => {
     ]);
   });
 
+  it('defers owner conversation history to the core query', async () => {
+    const loadRecentTurns = vi.fn(async () => ({ turns: [{ userText: '窄范围记录', assistantText: '不应预加载' }] }));
+    const recallEpisodes = vi.fn(async () => ({ text: '窄范围召回' }));
+    vi.stubGlobal('window', { MemoryAPI: {
+      get: vi.fn(async () => ({ coreText: '稳定记忆' })), loadRecentTurns, recallEpisodes,
+    } });
+    const service = new MemoryService(() => ({ activeModelPath: 'model-a' }) as PetConfigSnapshot);
+    const runtime = await service.resolve('之前说过什么', undefined, undefined, undefined, { deferConversationHistory: true });
+    expect(loadRecentTurns).not.toHaveBeenCalled();
+    expect(recallEpisodes).not.toHaveBeenCalled();
+    expect(runtime.historyMessages).toBeUndefined();
+    expect(runtime.contextText).toContain('稳定记忆');
+    expect(runtime.contextText).not.toContain('窄范围');
+  });
+
   it('summarizes only a bounded new batch and persists it through the memory bridge', async () => {
     const saved = { coreText: '# 核心记忆\n', state: { conversationCount: 8, lastConsolidatedCount: 8 } };
     const consolidate = vi.fn().mockResolvedValue(saved);

@@ -1,3 +1,4 @@
+import type { ConversationInbox } from '@app/modules/ai/modules/llm/infrastructure/ConversationInbox';
 import type { AiHostApi, ConversationChannel, ConversationChannelOptions } from '../../types';
 import { ConversationScheduler, type PluginConversationExecutor } from './ConversationScheduler';
 
@@ -13,8 +14,9 @@ export class AiHost implements AiHostApi {
     readModels: AiHostApi['getModels'],
     listen: AiHostApi['subscribe'],
     readRelationship?: AiHostApi['getRelationship'],
+    inbox?: ConversationInbox,
   ) {
-    this.conversations = new ConversationScheduler(execute, 4);
+    this.conversations = new ConversationScheduler(execute, 4, inbox);
     this.readModels = readModels;
     this.listen = listen;
     this.readRelationship = readRelationship;

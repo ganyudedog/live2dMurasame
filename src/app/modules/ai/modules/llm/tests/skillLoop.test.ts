@@ -11,13 +11,32 @@ const setup = () => {
     invoke: vi.fn(async (request) => request.command === 'commands.list' ? [
       { name: 'jobs.directories', skill: 'development', description: 'projects', parameters: { type: 'object', properties: {} } },
       { name: 'jobs.run', skill: 'development', description: 'run', parameters: { type: 'object', properties: {} } },
+      { name: 'jobs.history', audience: 'core', skill: 'development', description: 'history', parameters: { type: 'object', properties: {} } },
       { name: 'config.get', skill: 'settings', description: 'get', parameters: { type: 'object', properties: {} } },
       { name: 'config.update', skill: 'management', description: 'admin', parameters: {} },
     ] : request.command === 'jobs.directories' ? [{ id: 'project' }] : { id: 'task-1', status: 'queued', requestId: request.requestId }),
   };
   return session;
 };
-describe('progressive skill loop', () => {
+describe('Pi skill execution', () => {
+  it('binds the delegated task id to a command-declared continuation argument', async () => {
+    const session = setup();
+    const original = session.invoke;
+    session.invoke = vi.fn(async request => request.command === 'commands.list' ? [{
+      name: 'codex.task', skill: 'codex', description: 'continue', taskIdArgument: 'taskId',
+      parameters: { type: 'object', properties: { action: { type: 'string' }, taskId: { type: 'string' } } },
+    }] : original(request));
+    const complete = vi.fn()
+      .mockImplementationOnce(async messages => {
+        expect(JSON.stringify(messages)).toContain('known-task');
+        return call('codex_task', { action: 'continue', task: '续接' });
+      })
+      .mockResolvedValueOnce({ content: '完成' });
+    await runSkillLoop({ config: {}, text: '继续任务', requestId: 'continue-turn', taskId: 'known-task', session, complete });
+    expect(session.invoke).toHaveBeenCalledWith(expect.objectContaining({
+      command: 'codex.task', args: { action: 'continue', task: '续接', taskId: 'known-task' },
+    }));
+  });
   it('uses persisted discovery and the actual reply to resolve a follow-up without guessing a directory', async () => {
     const session = setup();
     const directory = 'C:\\Users\\主人\\Desktop\\code\\live2dMurasame';
@@ -35,13 +54,16 @@ describe('progressive skill loop', () => {
 
   it('preserves completed operations when the next model request fails', async () => {
     const session = setup();
-    const complete = vi.fn().mockResolvedValueOnce(call('loadSkill', { name: 'development' }))
+    const original = session.invoke;
+    session.invoke = vi.fn(async request => request.command === 'jobs.run'
+      ? { id: 'task-1', status: 'completed' } : original(request));
+    const complete = vi.fn()
       .mockResolvedValueOnce(call('jobs_run', { workspaceId: 'project', prompt: 'fix' }))
       .mockRejectedValueOnce(new Error('network offline'));
     const result = await runSkillLoop({ config: {}, text: '修复项目', requestId: 'partial', session, complete });
     expect(result.handled).toBe(true);
     expect(result.context).toContain('task-1');
-    expect(result.context).toContain('queued');
+    expect(result.context).toContain('completed');
     expect(result.context).toContain('network offline');
     expect(result.error).toContain('network offline');
     expect(result.context).toContain('workspaceId');
@@ -52,12 +74,11 @@ describe('progressive skill loop', () => {
     const session = setup();
     const original = session.invoke;
     session.invoke = vi.fn(async (request) => request.command === 'commands.list' ? original(request)
-      : { stdout: '很多输出'.repeat(4000), status: 'queued', id: `task-${request.invocationId}` });
+      : { stdout: '很多输出'.repeat(4000), status: 'completed', id: `task-${request.invocationId}` });
     let round = 0;
     const complete = vi.fn(async () => {
       round++;
-      if (round === 1) return call('loadSkill', { name: 'development' });
-      if (round === 5) throw new Error('network offline');
+      if (round === 4) throw new Error('network offline');
       return { content: null, tool_calls: Array.from({ length: 4 }, (_, index) => ({
         ...call('jobs_run', { workspaceId: 'project', prompt: '任务'.repeat(500) }).tool_calls[0], id: `call-${round}-${index}`,
       })) };
@@ -67,7 +88,7 @@ describe('progressive skill loop', () => {
     const context = JSON.parse(result.context);
     expect(context.error).toContain('network offline');
     expect(context.results).toHaveLength(12);
-    expect(context.results.at(-1)).toMatchObject({ status: 'queued', id: 'task-large:3:3' });
+    expect(context.results.at(-1)).toMatchObject({ status: 'completed', id: 'task-large:2:3' });
   });
 
   it('keeps executing with bounded history if compaction fails, and commits valid summaries', async () => {
@@ -91,7 +112,7 @@ describe('progressive skill loop', () => {
     let sawInstructions = false;
     const complete = vi.fn(async (messages: unknown) => {
       if (JSON.stringify(messages).includes('先确认内容再写入')) sawInstructions = true;
-      if (!sawInstructions) return call('loadSkill', { name: 'notes' });
+      expect(sawInstructions).toBe(true);
       if (!vi.mocked(session.invoke).mock.calls.some(([request]) => request.command === 'notes.add')) return call('notes_add', { text: 'hello' });
       return { content: '已记下' };
     });
@@ -102,27 +123,29 @@ describe('progressive skill loop', () => {
     expect(result.handled).toBe(true);
   });
 
-  it('loads tools, executes them and feeds observations back until the model finishes', async () => {
+  it('loads skill tools and returns an unfinished task to the caller immediately', async () => {
     const session = setup();
-    const replies = [call('loadSkill', { name: 'development' }), call('jobs_directories', {}), call('jobs_run', { workspaceId: 'project', prompt: 'fix' }), { content: '任务已接收' }];
+    const replies = [call('jobs_directories', {}), call('jobs_run', { workspaceId: 'project', prompt: 'fix' })];
     const offered: string[][] = [];
-    const complete = vi.fn<NonNullable<SkillLoopOptions['complete']>>(async (messages, tools) => {
+    const complete = vi.fn<NonNullable<SkillLoopOptions['complete']>>(async (_messages, tools) => {
       offered.push(tools.map((tool) => tool.type === 'function' ? tool.function.name : ''));
-      if (offered.length === 4) expect(JSON.stringify(messages)).toContain('task-1');
       return replies.shift()!;
     });
     const result = await runSkillLoop({ config: { model: 'model' }, text: '修复项目', requestId: 'message-1', session, complete });
     expect(result.handled).toBe(true);
-    expect(offered[0]).toEqual(['loadSkill', 'set_reminder']);
-    expect(offered[1]).toContain('jobs_run'); expect(offered.flat()).not.toContain('config_get');
+    expect(offered[0]).toEqual(['jobs_directories', 'jobs_run', 'config_get']);
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(result.context).toContain('task-1');
+    expect(offered.flat()).not.toContain('jobs_history');
+    expect(offered[1]).toContain('jobs_run'); expect(offered.flat()).toContain('config_get');
     expect(offered.flat()).not.toContain('config_update');
-    expect(session.invoke).toHaveBeenCalledWith(expect.objectContaining({ command: 'jobs.run', invocationId: 'message-1:2:0', requestId: 'message-1' }));
+    expect(session.invoke).toHaveBeenCalledWith(expect.objectContaining({ command: 'jobs.run', invocationId: 'message-1:1:0', requestId: 'message-1' }));
     expect(session.finish).toHaveBeenCalledWith('message-1', result);
   });
-  it('does not execute unavailable tools bundled with a skill load', async () => {
+  it('does not expose core queries or management commands to the child', async () => {
     const session = setup();
     const complete = vi.fn().mockResolvedValueOnce({ content: null, tool_calls: [
-      ...call('loadSkill', { name: 'development' }).tool_calls, ...call('jobs_run', { prompt: 'bad' }).tool_calls,
+      ...call('jobs_history', {}).tool_calls, ...call('config_update', { prompt: 'bad' }).tool_calls,
     ] }).mockResolvedValueOnce({ content: '需要重新调用工具' });
     await runSkillLoop({ config: {}, text: 'task', requestId: 'one', session, complete });
     expect(vi.mocked(session.invoke).mock.calls.filter(([request]) => request.command === 'jobs.run')).toHaveLength(0);
@@ -194,7 +217,7 @@ describe('progressive skill loop', () => {
 
   it('bounds the autonomous loop instead of running indefinitely', async () => {
     const session = setup();
-    const complete = vi.fn(async () => call('loadSkill', { name: 'settings' }));
+    const complete = vi.fn(async () => call('missing_tool', {}));
     const result = await runSkillLoop({ config: {}, text: 'settings', requestId: 'bounded', session, complete });
     expect(complete).toHaveBeenCalledTimes(100);
     expect(result.context).toContain('上限');

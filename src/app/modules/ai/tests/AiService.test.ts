@@ -22,7 +22,7 @@ const setup = (ownsConversationRuntime = true) => {
   };
   const llm = {
     ask: vi.fn<LlmService['ask']>(), dispose: vi.fn(),
-    bindPresence: vi.fn(), notePresenceInteraction: vi.fn(),
+    bindPresence: vi.fn(), notePresenceInteraction: vi.fn(), bindParentReply: vi.fn<LlmService['bindParentReply']>(),
   };
   const consumers = new Map<string, { submit: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; wait: ReturnType<typeof vi.fn>; summary: ReturnType<typeof vi.fn> }>();
   const tts = { start: vi.fn(), dispose: vi.fn(), cancelActive: vi.fn(), createDispatcher: vi.fn((id: string) => {
@@ -43,6 +43,24 @@ const setup = (ownsConversationRuntime = true) => {
 
 describe('voice interruption orchestration', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('delivers projected speech and per-sentence actions for a parent follow-up', async () => {
+    const { service, llm, consumers, stateBus } = setup();
+    const dialogue = vi.fn(); const action = vi.fn();
+    service.onDialogue(dialogue); service.onAction(action);
+    const deliver = llm.bindParentReply.mock.calls[0][0];
+    const completion = deliver('followup', [
+      { sentenceIndex: 0, displayText: '完成了。', speakText: '完了したよ。', actionIntent: { actionId: ['wave'] } },
+      { sentenceIndex: 1, displayText: '来看看。', speakText: '見てね。' },
+    ]);
+    consumers.get('followup')!.summary.mockReturnValue({ completed: true });
+    await completion;
+    expect(consumers.get('followup')!.submit.mock.calls).toEqual([['完了したよ。', '完成了。', 0], ['見てね。', '来看看。', 1]]);
+    expect(action).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'followup_s0', intent: { actionId: ['wave'] } }));
+    expect(dialogue).toHaveBeenCalledWith(expect.objectContaining({ type: 'sentence', requestId: 'followup_s1', text: '来看看。' }));
+    expect(stateBus.publishChatResponse).toHaveBeenCalledWith(expect.objectContaining({ id: 'followup', displayText: '完成了。\n来看看。', status: 'done' }));
+    await service.dispose();
+  });
 
   it('passes desktop attachments to the model once and publishes only text on failure and cancellation', async () => {
     const { service, llm, stateBus, trace } = setup();
@@ -66,6 +84,22 @@ describe('voice interruption orchestration', () => {
     await service.processChatRequest(request('normal'));
     expect(llm.ask).toHaveBeenCalledOnce();
     expect(stateBus.publishChatResponse).toHaveBeenCalledWith(expect.objectContaining({ id: 'normal', displayText: 'Hello', status: 'done' }));
+    await service.dispose();
+  });
+  it('releases a task report id after an error response so the report can retry', async () => {
+    const { service, llm, stateBus } = setup();
+    const item = { kind: 'task' as const, requestId: 'report-1', reportId: 'report-1', taskId: 'task-1', status: 'completed',
+      source: 'local', channelKey: 'desktop', conversationId: 'desktop', isOwner: true, body: '任务结果', detail: '完成' };
+    const request = { id: item.requestId, text: item.body, source: 'text' as const, status: 'pending' as const, createdAt: 1 };
+    llm.ask.mockResolvedValueOnce({ ok: false, error: 'offline' });
+    llm.ask.mockResolvedValueOnce({ ok: true, reply: { display_text: '任务状态已核实' } });
+    service.submitInboxItem(item);
+    await expect(service.processChatRequest(request)).rejects.toThrow('任务回报没有生成可交付的回复');
+    expect(stateBus.publishChatResponse).toHaveBeenCalledWith(expect.objectContaining({ id: item.requestId, status: 'error' }));
+    service.submitInboxItem(item);
+    await service.processChatRequest(request);
+    expect(llm.ask).toHaveBeenCalledTimes(2);
+    expect(stateBus.publishChatResponse).toHaveBeenLastCalledWith(expect.objectContaining({ id: item.requestId, status: 'done' }));
     await service.dispose();
   });
   it('executes a broadcast request only in the pet, retaining the panel LLM for action authoring', async () => {
@@ -158,7 +192,7 @@ describe('voice interruption orchestration', () => {
     await service.dispose();
   });
 
-  it('aborts before a final arrives and accepts new input while the old LLM still settles', async () => {
+  it('queues recognized ASR text behind the cancelled turn in the inbox', async () => {
     const { service, llm, tts, stateBus, consumers, speechStart, final } = setup();
     let resolveOld!: (result: { ok: boolean }) => void;
     llm.ask.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
@@ -172,11 +206,13 @@ describe('voice interruption orchestration', () => {
     expect(service.processing).toBe(false);
     expect(stateBus.publishChatResponse).toHaveBeenCalledWith(expect.objectContaining({ id: 'old', status: 'cancelled' }));
     final(request('new'));
-    expect(service.activeRequestId).toBe('new');
+    expect(service.activeRequestId).toBeNull();
+    expect(service.conversationInbox.pending().map(item => item.requestId)).toContain('new');
     const callsBeforeLateOutput = stateBus.publishChatResponse.mock.calls.length;
     oldOptions.onSentenceStreaming?.({ displayText: 'late speech', speakText: 'late speech', sentenceIndex: 1 });
     resolveOld({ ok: true });
     await old;
+    await vi.waitFor(() => expect(service.activeRequestId).toBe('new'));
     expect(consumers.get('old')?.submit).toHaveBeenCalledOnce();
     expect(stateBus.publishChatResponse.mock.calls).toHaveLength(callsBeforeLateOutput);
     expect(service.activeRequestId).toBe('new');

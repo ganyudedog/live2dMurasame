@@ -1,3 +1,4 @@
+import { ConversationInbox } from '../llm/infrastructure/ConversationInbox';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AiService } from '@app/modules/ai/service/AiService';
 import { createPluginHosts } from '@app/modules/plugin/hosts/createPluginHosts';
@@ -257,14 +258,42 @@ describe('ReminderRuntime', () => {
     expect(stored()[0].sentence).toBe(`距离期限还有{days:${target}}天`);
   });
 
+  it.each([true, false, undefined])('restores creator isOwner=%s before handing off a queued sentence', async isOwner => {
+    const inbox = new ConversationInbox();
+    const source = 'plugin:live2d.feishu';
+    const conversationId = 'oc_chat';
+    let release!: () => void;
+    const busy = inbox.enqueue({ source, conversationId, channelKey: 'feishu', kind: 'user', requestId: 'busy',
+      body: 'hello', isOwner: true }, () => new Promise<void>(resolve => { release = resolve; }));
+    const creator = new ReminderRuntime({ desktopDeliver: vi.fn() });
+    const { id } = creator.add({ dueAt: Date.now() + 1000, sentence: '喝水' },
+      { kind: 'channel', source, conversationId, channelId: 'old', isOwner });
+    creator.dispose();
+    const runtime = new ReminderRuntime({ inbox, desktopDeliver: vi.fn() });
+    runtime.start();
+    const send = vi.fn(async () => true);
+    runtime.registerChannel('old', send, 'feishu');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(inbox.pending().at(-1)).toMatchObject({ kind: 'reminder', reminderId: id, isOwner: isOwner === true });
+    expect(stored()[0].submittedAt).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    release();
+    await busy;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    runtime.confirmDelivery(id, true, source);
+    expect(stored()).toEqual([]);
+    runtime.dispose();
+  });
+
   it('does not deliver a morning report when the conversation request fails, then shows the reply', async () => {
     const delivered: string[] = [];
-    const generate = vi.fn<() => Promise<{ sentence: string }>>()
+    const consumeDesktop = vi.fn<() => Promise<string>>()
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ sentence: '今天先出门' });
+      .mockResolvedValueOnce('今天先出门');
     const runtime = new ReminderRuntime({
       desktopDeliver: async (sentence) => { delivered.push(sentence); },
-      generate,
+      consumeDesktop,
     });
     runtime.add({ dueAt: Date.now() + 1000, task: '写一份早报' }, { kind: 'desktop' });
     await vi.advanceTimersByTimeAsync(1000);
@@ -272,16 +301,17 @@ describe('ReminderRuntime', () => {
     expect(stored()[0]).toMatchObject({ task: '写一份早报' });
     expect(stored()[0].submittedAt).toBeUndefined();
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(delivered).toEqual(['今天先出门']);
+    expect(consumeDesktop).toHaveBeenCalledTimes(2);
+    expect(delivered).toEqual([]);
     expect(stored()).toEqual([]);
   });
 
   it('asks the channel before a due task and retries without a body while the channel is busy', async () => {
-    const generate = vi.fn(async () => ({ sentence: '不该先生成' }));
+    const generate = vi.fn(async () => '不该先生成');
     const deliver = vi.fn()
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce({ sentence: '今天先出门' });
-    const runtime = new ReminderRuntime({ desktopDeliver: async () => undefined, generate });
+    const runtime = new ReminderRuntime({ desktopDeliver: async () => undefined, consumeDesktop: generate });
     const channel = { kind: 'channel' as const, channelId: 'room', source: 'plugin', conversationId: 'chat' };
     runtime.registerChannel('room', deliver);
     const { id } = runtime.add({ dueAt: Date.now() + 1000, task: '写一份早报' }, channel);
@@ -384,6 +414,7 @@ describe('ReminderRuntime', () => {
 
   it('reaches the desktop dialogue through the pet reminder host', async () => {
     const seen: { text: string; id: string }[] = [];
+    const generate = vi.fn(async () => ({ sentence: '该喝水了' }));
     let apply: ((request: unknown) => { id: string }) | undefined;
     const hosts = createPluginHosts({
       windowKind: 'pet',
@@ -392,7 +423,7 @@ describe('ReminderRuntime', () => {
       electron: { bridge: {} } as never,
       ai: {
         deliverReminder: async (text: string, id: string) => { seen.push({ text, id }); },
-        generateReminder: async () => ({ sentence: '未使用' }),
+        consumeDesktop: generate,
         bindReminderSink: (sink: (request: unknown) => { id: string }) => { apply = sink; },
       } as never,
     });
@@ -401,6 +432,7 @@ describe('ReminderRuntime', () => {
     expect(seen).toEqual([]);
     await vi.advanceTimersByTimeAsync(1000);
     expect(seen).toEqual([{ text: '该喝水了', id }]);
+    expect(generate).not.toHaveBeenCalled();
     hosts.dispose();
   });
 

@@ -24,6 +24,15 @@ async function messageImages(channel, messageId, resources) {
 const createTransport = (emit, report) => {
   let channel;
   let state = 'idle';
+  async function collaborators(client, appId) {
+    try {
+      const result = await client.rawClient.application.applicationCollaborators.get({
+        path: { app_id: appId }, params: { user_id_type: 'open_id' },
+      });
+      if (result.code === 0) return result.data?.collaborators ?? [];
+    } catch { /* Unverified roles use ordinary member permissions. */ }
+    return [];
+  }
   function status(next) {
     state = next;
     emit('status', { state });
@@ -54,15 +63,8 @@ const createTransport = (emit, report) => {
         const text = message.content?.trim() || (resources.length ? `[附有 ${resources.length} 张图片]` : '');
         if (channel !== next || !text || !message.chatId || !message.messageId || !message.senderId) return;
         if (message.chatType !== 'p2p' && !message.mentionedBot) return;
-        let role;
-        if (message.senderId.startsWith('ou_')) {
-          try {
-            const roles = await next.rawClient.application.applicationCollaborators.get({
-              path: { app_id: appId }, params: { user_id_type: 'open_id' },
-            });
-            if (roles.code === 0) role = roles.data?.collaborators?.find(member => member.user_id === message.senderId)?.type;
-          } catch { /* Unverified roles use ordinary member permissions. */ }
-        }
+        const members = message.senderId.startsWith('ou_') ? await collaborators(next, appId) : [];
+        const role = members.find(member => member.user_id === message.senderId)?.type;
         if (channel !== next) return;
         let images, imageError;
         if (resources.length) {
@@ -90,6 +92,12 @@ const createTransport = (emit, report) => {
         status('reconnecting');
         report('connection.reconnecting', {}, false);
       });
+      async function connected() {
+        const members = await collaborators(next, appId);
+        if (channel !== next) return;
+        emit('members', members.map(({ user_id, type }) => ({ id: user_id, role: type })));
+        status('connected');
+      }
       next.on('reconnected', () => {
         if (channel !== next) return;
         status('connected');
@@ -97,7 +105,7 @@ const createTransport = (emit, report) => {
       });
       try {
         await next.connect();
-        if (channel === next) status('connected');
+        if (channel === next) await connected();
         else await next.disconnect();
       } catch (error) {
         if (channel === next) { channel = undefined; status('error'); }
@@ -106,10 +114,13 @@ const createTransport = (emit, report) => {
       }
     },
     stop,
-    async send({ replyTo, text, deliveryId }) {
+    async send({ replyTo, chatId, text, deliveryId }) {
       if (!channel || state !== 'connected') throw new Error('飞书长连接未连接');
       const uuid = createHash('sha256').update(deliveryId ?? replyTo).digest('hex').slice(0, 32);
-      const result = await channel.rawClient.im.message.reply({
+      const result = chatId ? await channel.rawClient.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text }), uuid },
+      }) : await channel.rawClient.im.message.reply({
         path: { message_id: replyTo },
         data: { msg_type: 'text', content: JSON.stringify({ text }), uuid },
       });
@@ -146,7 +157,9 @@ export function startService(storage, report = () => {}) {
   }
   const transport = createTransport((event, payload) => {
     if (disposed) return;
-    if (event === 'message') {
+    if (event === 'members') {
+      storage.setTransient?.('members', payload);
+    } else if (event === 'message') {
       if (payload.conversationType === 'group' && !payload.mentionsBot) return;
       const key = `message.${payload.messageId}`;
       if (storage.get(key) !== undefined || (storage.get('seenMessages') ?? []).includes(payload.messageId)) return;
@@ -157,6 +170,7 @@ export function startService(storage, report = () => {}) {
         storage.setTransient(imageKey, images);
         message.imageCount = images.length;
       }
+      storage.set('pendingMessages', [...new Set([...(storage.get('pendingMessages') ?? []), key])]);
       storage.set(key, message);
     } else {
       resetRetry();
@@ -181,8 +195,10 @@ export function startService(storage, report = () => {}) {
       }
       if (!previous?.replyMessageId) {
         if (reply.deliveryId) storage.set(key, { submitting: true });
-        const receipt = await transport.send({ replyTo: reply.messageId, text: reply.text, ...(reply.deliveryId ? { deliveryId: id } : {}) });
+        const target = reply.chatId ? { chatId: reply.chatId } : { replyTo: reply.messageId };
+        const receipt = await transport.send({ ...target, text: reply.text, ...(reply.deliveryId ? { deliveryId: id } : {}) });
         storage.set(key, { replyMessageId: receipt.messageId });
+        if (!reply.deliveryId) storage.set('pendingMessages', (storage.get('pendingMessages') ?? []).filter(pending => pending !== key));
         const attempt = attempts.get(id) ?? 0;
         attempts.delete(id);
         report('delivery.succeeded', { messageId: reply.messageId, attempt }, false);
@@ -234,6 +250,12 @@ export function startService(storage, report = () => {}) {
   const unsubscribe = storage.subscribe(key => {
     if (key === 'petActive' && !storage.get(key)) clearImages();
     if (key === 'settings' || key === 'petActive') configure();
+    if (key === 'petActive' && storage.get(key)) {
+      for (const pending of storage.get('pendingMessages') ?? []) {
+        const message = storage.get(pending);
+        if (message?.messageId) storage.set(pending, message);
+      }
+    }
     if (key.startsWith('reply.')) {
       const reply = storage.get(key);
       if (!reply) return;

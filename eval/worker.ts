@@ -1,3 +1,4 @@
+import { acceptInitialReply } from './model';
 import { checkOffline } from './offline';
 import { workerData, parentPort } from 'node:worker_threads';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ import { AiService } from '../src/app/modules/ai/service/AiService';
 import { createDefaultConversationExecutor } from '../src/app/modules/plugin/hosts/ai/createConversationExecutor';
 import { ConversationScheduler } from '../src/app/modules/plugin/hosts/ai/ConversationScheduler';
 import { ReminderRuntime, reminderStorageKey } from '../src/app/modules/ai/modules/reminders/ReminderRuntime';
+import { ConversationInbox } from '../src/app/modules/ai/modules/llm/infrastructure/ConversationInbox';
 
 const noop = () => {};
 const log = {
@@ -32,17 +34,24 @@ const scope = {
   source: 'plugin:sample',
   senderId: 'sample-user',
   conversationId: 'room' in scenario.input ? scenario.input.room : 'sample',
+  ...(scenario.entry === 'task-report' ? {
+    verifiedPrivateOwner: true,
+    memoryArchive: { platform: 'sample', scope: 'private' as const, id: 'owner-private-room' },
+  } : {}),
   local: false,
   owner: 'sample',
 };
-const command = 'command' in scenario.doubles ? scenario.doubles.command : undefined;
-if (command)
+const commands = 'commands' in scenario.doubles ? scenario.doubles.commands
+  : 'command' in scenario.doubles ? [scenario.doubles.command] : [];
+for (const command of commands)
   cli.registerExternal('sample', command.name, {
+    audience: command.audience,
     skill: 'sample',
     description: 'Look up a sample ticket',
     schema: z.record(z.string(), z.unknown()),
     execute: (args) => {
       observed.commands.push({ name: command.name, args });
+      observed.audiences.push({ name: command.name, audience: command.audience ?? 'skill' });
       return command.result;
     },
   });
@@ -102,8 +111,11 @@ async function run() {
         log as never,
       );
       const scheduler = new ConversationScheduler(execute);
+      let delivered!: () => void;
+      const delivery = new Promise<void>(resolve => { delivered = resolve; });
       const channel = scheduler.openChannel({
         source: scope.source,
+        deliverReport: async report => { observed.sent.push({ room: report.conversationId, text: report.text }); delivered(); return { accepted: true }; },
         conversationId: 'default-room',
         interaction: { mode: 'queue' },
       });
@@ -116,7 +128,7 @@ async function run() {
               return;
             }
             observed.sent.push({ room: response.conversationId, text: response.text });
-            if (doubles.send) resolve();
+            if (doubles.send) { acceptInitialReply(); resolve(); }
             else reject(Error('Channel sender rejected reply'));
           });
           const result = channel.sendText({
@@ -127,6 +139,72 @@ async function run() {
           });
           if (!result.accepted) reject(Error(`Request rejected: ${result.reason}`));
         });
+        await delivery;
+      } finally {
+        scheduler.dispose();
+      }
+      break;
+    }
+    case 'task-report': {
+      const { input, doubles } = scenario;
+      const inbox = new ConversationInbox();
+      const memoryApi = {
+        loadRecentTurns: async () => ({ turns: [] }),
+        recallEpisodes: async () => ({ text: '' }),
+        appendConversation: async () => ({ state: {} }),
+      };
+      Object.assign(globalThis, {
+        window: {
+          localStorage: storage,
+          MemoryAPI: memoryApi,
+          CliAPI: {
+            open: () => 'sample-session',
+            close: async () => {},
+            reply: async () => {},
+            claim: (_id: string, request: string, text: string) => cli.claim(scope, request, text),
+            finish: (_id: string, request: string, result: unknown) => cli.finish(scope, request, result),
+            invoke: (_id: string, request: unknown) => cli.invoke(request, scope),
+          },
+        },
+      });
+      const execute = createDefaultConversationExecutor(
+        { activeModelPath: '/sample-model', globalModelConfig: { apiKey: 'fixture', llmModels: [{ id: 'fixture', efforts: [] }] } } as never,
+        log as never,
+      );
+      const executor = async (...args: Parameters<typeof execute>) => {
+        const result = execute(...args);
+        observed.inboxRecords.push(...inbox.pending().map(({ kind, requestId, source, channelKey, conversationId, reportId, taskId, status, detail }) => ({
+          kind, requestId, source, channelKey, conversationId, reportId, taskId, status, detail,
+        })));
+        return result;
+      };
+      const scheduler = new ConversationScheduler(executor, 4, inbox);
+      let delivered!: () => void;
+      const delivery = new Promise<void>(resolve => { delivered = resolve; });
+      const channel = scheduler.openChannel({
+        source: scope.source,
+        conversationId: input.room,
+        interaction: { mode: 'queue' },
+        deliverReport: async report => {
+          observed.reports.push({ id: report.id, requestId: report.requestId, conversationId: report.conversationId, text: report.text });
+          observed.sent.push({ room: report.conversationId, text: report.text });
+          delivered();
+          return doubles.send ? { accepted: true } : 'pending';
+        },
+      });
+      try {
+        await scheduler.deliverReport(scope.source, input.room, {
+          id: input.reportId,
+          taskId: input.taskId,
+          status: 'completed',
+          requestId: input.requestId,
+          conversationId: input.room,
+          text: input.detail,
+          sender: { id: scope.senderId },
+          isOwner: true,
+          memoryArchive: scope.memoryArchive!,
+        });
+        await delivery;
       } finally {
         scheduler.dispose();
       }

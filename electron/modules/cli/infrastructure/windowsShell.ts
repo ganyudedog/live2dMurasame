@@ -24,7 +24,7 @@ const powershellPath = (): string => path.join(
 
 /** Run an allowlisted PowerShell query on the host, with a fresh process per call. */
 export const runWindowsShell = (command: string, access: ShellAccess = { roots: [], denied: [] }): Promise<ShellResult> => {
-  if (process.platform !== 'win32') return Promise.reject(new Error('shell.run 仅支持 Windows'));
+  if (process.platform !== 'win32') return Promise.reject(new Error('powershell 仅支持 Windows'));
   return new Promise((resolve, reject) => {
     const script = Buffer.from(buildWindowsShellScript(command, access), 'utf16le').toString('base64');
     execFile(powershellPath(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', script], {
@@ -40,11 +40,11 @@ export const runWindowsShell = (command: string, access: ShellAccess = { roots: 
         return;
       }
       if (failed?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-        reject(new Error('shell.run 输出超过限制，请缩小查询范围'));
+        reject(new Error('powershell 输出超过限制，请缩小查询范围'));
         return;
       }
       if (failed?.killed) {
-        reject(new Error('shell.run 超时'));
+        reject(new Error('powershell 超时'));
         return;
       }
       if (failed && typeof failed.code !== 'number') {

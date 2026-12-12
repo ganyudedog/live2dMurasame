@@ -14,6 +14,10 @@ const RULES: ReadonlyArray<{ icon: ReactNode; title: string; detail: string }> =
 const DOC_TOOLS: ReadonlyArray<{ name: string; detail: string }> = [
   { name: 'feishu.docx.read', detail: '读取 docx 或知识库链接，按页返回正文块' },
   { name: 'feishu.docx.update', detail: '只在你明确要求时，改写某一块的文字' },
+  { name: 'feishu.docx.create', detail: '新建文档，并把 Markdown 转成标题、列表、代码块后写入' },
+  { name: 'feishu.docx.applyMarkdown', detail: '把 Markdown 追加到文末，或插到指定块之后，不删除已有块' },
+  { name: 'feishu.board.create', detail: '创建空白画板。画板只能放在文档里；省略文档时先建一篇同名文档' },
+  { name: 'feishu.bitable.create', detail: '用一张 Markdown 表创建多维表格，表头和单元格都是文本' },
 ];
 
 function Stat({ label, value, tone = 'neutral' }: { label: string; value: ReactNode; tone?: 'neutral' | 'warning' }) {
@@ -79,9 +83,10 @@ function MessagingView({ context }: { context: UiRenderContext }) {
         </li>)}
       </ul>
       <p className={`border-t border-border pt-3 ${HINT}`}>
-        应用还需要开通对应的文档权限：读取用 <code className="font-mono">docx:document:readonly</code>，修改用
-        {' '}<code className="font-mono">docx:document</code>，知识库链接另需 <code className="font-mono">wiki:wiki:readonly</code>；
-        并把应用加为文档协作者。
+        应用还需要开通对应的文档权限：读取用 <code className="font-mono">docx:document:readonly</code>，创建和修改用
+        {' '}<code className="font-mono">docx:document</code>，知识库链接另需 <code className="font-mono">wiki:wiki:readonly</code>。
+        在文档里插入画板同样使用 <code className="font-mono">docx:document</code>。多维表格的创建、文本字段和记录使用
+        {' '}<code className="font-mono">bitable:app</code>。并把应用加为文档协作者。
       </p>
     </Section>
   </div>;

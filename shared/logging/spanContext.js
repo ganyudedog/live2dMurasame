@@ -9,6 +9,8 @@ export const isSpanContext = (value) => Boolean(value) && typeof value === 'obje
 
 export const eventAttributes = (event, data) => {
   if (!data || typeof data !== 'object') return undefined;
+  if ((event === 'tool.session.failed' || event === 'tool.session.unavailable') && typeof data.reason === 'string')
+    return { reason: data.reason.slice(0, 160) };
   if (event === 'conversation.images' && Number.isFinite(data.imageCount) && Number.isFinite(data.imageBytes))
     return { imageCount: data.imageCount, imageBytes: data.imageBytes };
   if (event === 'llm.generation.attempt' && Number.isInteger(data.attempt) && Number.isFinite(data.durationMs)

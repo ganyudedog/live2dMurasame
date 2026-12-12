@@ -44,7 +44,7 @@ describe('provider prompt cache and streaming usage', () => {
     const systemPrompt = messages[0].content;
     expect(systemPrompt).toContain('每项必须同时包含非空字符串 speak_text 和 display_text');
     expect(systemPrompt).toContain('不得因为历史只有 display_text 而省略本轮 speak_text');
-    expect(systemPrompt).toContain('历史未保存动作字段不代表本轮禁止使用动作');
+    expect(systemPrompt).toContain('当前没有可用动作表，省略 action_intent');
     expect(systemPrompt.indexOf('每项必须同时包含')).toBeLessThan(systemPrompt.indexOf('日常场景：'));
     expect(messages[1]).toMatchObject({ role: 'user', content: expect.stringContaining(JSON.stringify(historyMessages)) });
     expect(messages[1].content).toContain('用户输入：可是我想听嘛');
@@ -102,8 +102,9 @@ describe('provider prompt cache and streaming usage', () => {
       ? { ...action, label: '侧头倾听', description: '修正后的描述' } : action);
     await requestStage2LLM(config, { userText: 'hello', actionCapability: { actions: changed } });
     const third = network.create.mock.lastCall![0];
-    expect(third.messages[0].content).toContain('侧头倾听（head），修正后的描述');
-    const catalogStart = first.messages[0].content.indexOf('动作标签 @action:');
+    expect(third.messages[0].content).toContain(`本轮动作表 ${JSON.stringify([changed[1], changed[0]])}`);
+    const catalogStart = first.messages[0].content.indexOf('本轮动作表 ');
+    expect(catalogStart).toBeGreaterThan(0);
     expect(third.messages[0].content.slice(0, catalogStart)).toBe(first.messages[0].content.slice(0, catalogStart));
   });
 
@@ -198,8 +199,8 @@ describe('provider prompt cache and streaming usage', () => {
     const systemPrompt = messages[0].content;
     expect(systemPrompt.indexOf('[本轮输出协议]')).toBeLessThan(systemPrompt.indexOf('用户：看得到吗'));
     expect(systemPrompt).toContain('不得直接输出纯文本、角色名加冒号的对白');
-    expect(systemPrompt).toContain('首次回复也必须遵守此协议');
-    expect(systemPrompt).toContain('本轮输出仍须遵守上述 json 契约');
+    expect(systemPrompt).toContain('仅在直接回复用户时');
+    expect(systemPrompt).not.toContain('日常场景：');
     const example = systemPrompt.split('\n').find((line: string) => line.startsWith('{"'))!;
     expect(JSON.parse(example).sentences[0]).toMatchObject({ display_text: expect.any(String) });
     if (speechEnabled) {
@@ -207,7 +208,8 @@ describe('provider prompt cache and streaming usage', () => {
       expect(systemPrompt).toContain('speak_text 必须使用日语');
     } else {
       expect(Object.keys(JSON.parse(example).sentences[0])).toEqual(['display_text']);
-      expect(systemPrompt).toContain('不要输出 speak_text 或 action_intent');
+      expect(systemPrompt).toContain('省略 speak_text');
+      expect(systemPrompt).toContain('省略 action_intent');
       expect(systemPrompt).not.toContain('朗读文本');
     }
   });

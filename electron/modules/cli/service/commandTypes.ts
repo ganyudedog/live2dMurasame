@@ -25,9 +25,12 @@ export interface CommandContext {
   /** Stable task owner resolved by the kernel when the conversation session opens. */
   principalId?: string;
   channelKey?: string;
+  verifiedPrivateOwner?: boolean;
+  memoryArchive?: { platform: string; scope: 'group' | 'private'; id: string };
   local: boolean;
   owner: string;
   requestId?: string;
+  originRequestId?: string;
   /** 这一次宿主 span。插件的子 span 接在它下面，不能从共享 host 上读取。 */
   trace?: { traceId: string; spanId: string };
   observability?: Observability;
@@ -35,6 +38,7 @@ export interface CommandContext {
 
 export interface CommandCatalogEntry {
   name: string;
+  audience: 'core' | 'skill';
   description: string;
   skill: CommandSkill;
   parameters: Record<string, unknown>;
@@ -45,9 +49,12 @@ export interface CommandCatalogEntry {
   journalExcludedArgs?: readonly string[];
   /** 当前对话图片注入到该参数，模型工具调用不需要自行提供它。 */
   turnImageArgument?: string;
+  taskIdArgument?: string;
+  executionMode?: 'parallel' | 'sequential';
 }
 
 export interface CliCommand<TArgs> {
+  audience?: 'core' | 'skill';
   schema: { parse: (input: unknown) => TArgs };
   description: string;
   skill: CommandSkill;
@@ -58,6 +65,8 @@ export interface CliCommand<TArgs> {
   journalExcludedArgs?: readonly string[];
   /** 当前对话图片注入到该参数，模型工具调用不需要自行提供它。 */
   turnImageArgument?: string;
+  taskIdArgument?: string;
+  executionMode?: 'parallel' | 'sequential';
   /** 目录里直接使用的 JSON Schema。运行时插件跨进程登记时无法传递 Zod。 */
   parameters?: Record<string, unknown>;
   localOnly?: boolean;

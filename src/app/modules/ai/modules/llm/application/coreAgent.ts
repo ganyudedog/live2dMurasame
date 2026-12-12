@@ -1,0 +1,107 @@
+import { SentenceStreamParser, type ParsedSentence } from '../domain/replyParser';
+import { stage2LlmReplySchema } from '../domain/schema';
+import { parseActionIntent } from '../../../../live2d/modules/actions/domain/schema';
+import type { CommandScope, CommandSession } from '../../../../../../../shared/cli/contracts';
+import type { Stage2LLMConfig, Stage2LLMRequest } from '../domain/types';
+import { imageStats } from '../../../../../../../shared/ai/turnImages.js';
+import { buildStage2SystemPrompt, formatLocalClock } from '../domain/prompt';
+import type { PromptUsage } from '../infrastructure/promptCache';
+import type { ConversationInboxItem } from '../infrastructure/ConversationInbox';
+import { PiConversation, type Settlement, type Origin } from '../infrastructure/PiConversation';
+import { parseReminder, reminderParameters, type ReminderToolRequest } from '../../reminders/reminderPlan';
+
+export interface CoreAgentOptions {
+  conversation: PiConversation;
+  config: Stage2LLMConfig;
+  text: string;
+  requestId: string;
+  sender?: { id: string; displayName?: string };
+  sessionScope?: CommandScope;
+  openSession: (scope?: CommandScope) => Promise<CommandSession | null | undefined>;
+  signal?: AbortSignal;
+  channelReady?: Promise<void>;
+  parent?: { traceId: string; spanId: string };
+  taskReport?: ConversationInboxItem;
+  allowedSkillCommands?: readonly string[];
+  reply?: Stage2LLMRequest;
+  onReminder?: (request: ReminderToolRequest) => Promise<unknown> | unknown;
+  deliver: (id: string, text: string, origin: Origin, presentation: { sentences: ParsedSentence[] }) => Promise<void>;
+}
+export interface CoreAgentResult {
+  rawText: string;
+  usedModel: string;
+  usage?: PromptUsage;
+  handled: boolean;
+  context: string;
+}
+
+function formatReply(messages: string[], reply?: Stage2LLMRequest): string {
+  const allowed = new Set(reply?.actionCapability?.actions.map(action => action.id));
+  const sentences = messages.flatMap(message => {
+    const text = message.trim();
+    if (!text.startsWith('{')) {
+      const segmenter = new Intl.Segmenter(reply?.displayLang ?? 'zh', { granularity: 'sentence' });
+      return [...segmenter.segment(text)].map(part => ({ display_text: part.segment.trim() })).filter(item => item.display_text);
+    }
+    return stage2LlmReplySchema.parse(JSON.parse(text)).sentences.map(sentence => {
+      const action = parseActionIntent(sentence.action_intent);
+      const valid = action && [action.actionId].flat(2).every(id => allowed.has(id));
+      return {
+        display_text: sentence.display_text,
+        speak_text: reply?.speechEnabled ? sentence.speak_text : undefined,
+        action_intent: valid ? { action_id: action.actionId } : undefined,
+      };
+    });
+  });
+  return sentences.length ? JSON.stringify({ sentences }) : '';
+}
+
+export async function runCoreAgent(options: CoreAgentOptions): Promise<CoreAgentResult> {
+  imageStats(options.reply?.images);
+  options.signal?.throwIfAborted();
+  const reply = options.reply;
+  const report = options.taskReport;
+  let settlement: Settlement | undefined;
+  if (report) {
+    if (report.status !== 'completed' && report.status !== 'failed') throw new Error('只有 completed 或 failed 可以进入父 agent');
+    settlement = { role: 'settlement', id: report.reportId ?? report.requestId, taskId: report.taskId, childId: report.dispatchId,
+      status: report.status, text: report.detail ?? report.body, timestamp: 0 };
+  }
+  const persona = [
+    '需要调用工具时直接使用原生工具调用，省略正文。',
+    '对话和查询命令解决不了的事就派工。派工失败或结算里没有所要的结果，就告诉用户办不到，不用记忆、印象或猜测补上。',
+    buildStage2SystemPrompt({ ...reply, speechEnabled: reply?.speechEnabled === true }),
+    formatLocalClock(),
+  ].join('\n');
+  const text = [reply?.presenceLine, options.text].filter(Boolean).join('\n');
+  const format = (messages: string[]) => formatReply(messages, reply);
+  // Previously cached turns contain plain prose.
+  const readReply = (text: string) => text.trimStart().startsWith('{') ? text : format([text]);
+  const result = await options.conversation.run({
+    requestId: options.requestId, text, images: reply?.images, sender: options.sender,
+    trace: options.parent, settlement, channelReady: options.channelReady, signal: options.signal, sessionScope: options.sessionScope,
+    config: options.config, persona, allowedSkillCommands: options.allowedSkillCommands,
+    openSession: options.openSession,
+    formatReply: format,
+    deliver: async (id, text, origin) => {
+      const parser = new SentenceStreamParser();
+      const sentences = parser.push(readReply(text)).flatMap(event => event.type === 'sentence-complete' ? [event.sentence] : []);
+      parser.finish();
+      await options.deliver(id, sentences.map(sentence => sentence.displayText).join('\n'), origin, { sentences });
+    },
+    extraChildTools: options.onReminder ? [{
+      name: 'set_reminder', label: 'set_reminder',
+      description: `创建或修改原渠道的提醒。一次用 dueAt，周期用 schedule。到点生成的内容用 task 保存说明。${formatLocalClock()}`,
+      parameters: reminderParameters,
+      execute: async (id, args) => {
+        const request = parseReminder(args, reply?.speakLang);
+        if ((request.action ?? 'add') === 'add') request.id ??= `reminder_${options.requestId}:${id}`;
+        const result = await options.onReminder!(request);
+        return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
+      },
+    }] : [],
+  });
+  const rawText = readReply(result.text);
+  reply?.onStreamDelta?.({ deltaText: rawText, aggregateText: rawText });
+  return { rawText, usedModel: options.config.model ?? '', handled: true, context: result.context };
+}

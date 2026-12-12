@@ -45,7 +45,8 @@ const setup = async () => {
     protectedRoot: path.join(dir, 'appdata'),
     log: { lineage() {} },
     live2dEnvironmentService: live,
-    modelEnvironmentService: { updateConfiguration: () => ({}), getConfiguration: () => ({}), getInteractionView: () => null },
+    modelEnvironmentService: { updateConfiguration: () => ({}), getConfiguration: () => ({}), getInteractionView: () => null,
+      getMemory: () => ({ coreText: '' }), loadRecentMemoryTurns: () => ({ turns: [] }), recallMemoryEpisodes: () => ({ matches: [] }) },
     publishSnapshot,
     sendAll: vi.fn(),
   });
@@ -70,24 +71,40 @@ describe('CLI dispatch, persistence and host policy', () => {
     const removeHandler = vi.fn();
     const dispose = registerCliIpc({ ipcMain: { handle, removeHandler } as unknown as IpcMain, cli: runtime.cli });
     expect(handle.mock.calls.map(([name]) => name)).toEqual([
-      'cli:open', 'cli:invoke', 'cli:claim', 'cli:finish', 'cli:close', 'cli:reply', 'cli:compact',
+      'cli:open', 'cli:span', 'cli:invoke', 'cli:claim', 'cli:finish', 'cli:close', 'cli:reply', 'cli:compact',
     ]);
     dispose();
     expect(removeHandler.mock.calls).toHaveLength(handle.mock.calls.length);
   });
 
-  it('passes current host read roots and the protected directory to shell.run', async () => {
+
+  it('allows core queries through a bound IPC session without a dispatch grant', async () => {
+    const { runtime } = await setup();
+    runtime.cli.register('status.query', { audience: 'core', skill: 'status', description: 'read status', schema: z.object({}), execute: () => ({ ok: true }) });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const dispose = registerCliIpc({ ipcMain: { handle: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler), removeHandler: vi.fn() } as unknown as IpcMain, cli: runtime.cli });
+    const event = { senderFrame: { url: 'app://pet/index.html' }, sender: { id: 1, once: vi.fn() } };
+    try {
+      const session = handlers.get('cli:open')!(event, { source: 'plugin:ungranted', conversationId: 'room', senderId: 'sender' });
+      const listed = await handlers.get('cli:invoke')!(event, session, request('commands.list')) as { name: string }[];
+      expect(listed.map(item => item.name)).toContain('status.query');
+      expect(listed.map(item => item.name)).not.toContain('jobs.run');
+      expect(await handlers.get('cli:invoke')!(event, session, request('status.query'))).toEqual({ ok: true });
+      await expect(handlers.get('cli:invoke')!(event, session, request('jobs.run', { workspaceId: 'project', prompt: 'test' }))).rejects.toThrow('not enabled');
+    } finally { dispose(); }
+  });
+
+  it('passes current host read roots and the protected directory to Pi powershell', async () => {
     const run = vi.spyOn(windowsShell, 'runWindowsShell').mockResolvedValue({ stdout: 'ok', stderr: '', exitCode: 0 });
     try {
       const { runtime, dir } = await setup();
       const protectedRoot = path.join(dir, 'appdata');
       fs.mkdirSync(protectedRoot);
       await updatePolicy(runtime.cli, { shellReadRoots: [dir] });
-      await runtime.cli.invoke(request('shell.run', { command: 'Get-Location' }), context);
-      expect(run).toHaveBeenLastCalledWith('Get-Location', { roots: [fs.realpathSync(dir)], denied: [fs.realpathSync(protectedRoot)] });
+      await runtime.cli.invoke(request('pi.powershell', { command: 'Get-Location' }), context);
+      expect(run).toHaveBeenLastCalledWith('Get-Location', { roots: [fs.realpathSync(dir)], denied: [fs.realpathSync(protectedRoot)], cwd: fs.realpathSync(dir), strictPaths: true });
       await updatePolicy(runtime.cli, { shellReadRoots: [] });
-      await runtime.cli.invoke(request('shell.run', { command: 'Get-Location' }), context);
-      expect(run).toHaveBeenLastCalledWith('Get-Location', { roots: [], denied: [fs.realpathSync(protectedRoot)] });
+      await expect(runtime.cli.invoke(request('pi.powershell', { command: 'Get-Location' }), context)).rejects.toThrow('shellReadRoots');
     } finally { run.mockRestore(); }
   });
 
@@ -156,6 +173,15 @@ describe('CLI dispatch, persistence and host policy', () => {
     await expect(runtime.cli.invoke(request('notes.add', { text: 'again' }), context)).rejects.toThrow('unavailable');
   });
 
+  it('registers plugin camel-case command names without changing their identity', async () => {
+    const { runtime } = await setup();
+    runtime.cli.registerExternal('test.plugin', 'notes.applyMarkdown', {
+      skill: 'notes', description: 'apply text', schema: z.object({ text: z.string() }), execute: args => args.text,
+    });
+    expect(await runtime.cli.invoke(request('notes.applyMarkdown', { text: 'saved' }), context)).toBe('saved');
+    expect(runtime.cli.list(context).some(tool => tool.name === 'notes.applyMarkdown')).toBe(true);
+  });
+
   it('validates configuration, redacts credentials, checks revisions and broadcasts once on retry', async () => {
     const { runtime, live, publishSnapshot } = await setup();
     const read = await runtime.cli.invoke(request('config.get', { scope: 'global' }), context) as { revision: string };
@@ -192,9 +218,9 @@ describe('CLI dispatch, persistence and host policy', () => {
   it('rejects shell lookup outside Windows and still registers the command', async () => {
     const { runtime } = await setup();
     const listed = await runtime.cli.invoke(request('commands.list'), context) as Array<{ name: string }>;
-    expect(listed.map((item) => item.name)).toContain('shell.run');
+    expect(listed.map((item) => item.name)).toContain('pi.powershell');
     if (process.platform === 'win32') return;
-    await expect(runtime.cli.invoke(request('shell.run', { command: 'Get-Location' }), context)).rejects.toThrow('仅支持 Windows');
+    await expect(runtime.cli.invoke(request('pi.powershell', { command: 'Get-Location' }), context)).rejects.toThrow('仅支持 Windows');
   });
 
   it('does not expose or accept a kernel project directory registry', async () => {
@@ -214,7 +240,10 @@ describe('CLI dispatch, persistence and host policy', () => {
   it('requires a remote grant and keeps remote owners separate', async () => {
     const { runtime } = await setup();
     const remote: CommandContext = { owner: 'remote-person', local: false, source: 'plugin:example', conversationId: 'group' };
-    await expect(runtime.cli.invoke(request('commands.list'), remote)).rejects.toThrow('not enabled');
+    const denied = await runtime.cli.invoke(request('commands.list'), remote) as Array<{ name: string; audience: string }>;
+    expect(denied.some((item) => item.name === 'memory.history' && item.audience === 'core')).toBe(true);
+    expect(denied.some((item) => item.audience !== 'core')).toBe(false);
+    await expect(runtime.cli.invoke(request('pi.powershell', { command: 'Get-Location' }), remote)).rejects.toThrow('not enabled');
     await updatePolicy(runtime.cli, { pluginCliWhitelist: ['plugin:example'].map((source) => ({ pluginId: source.slice(7), cliEnabled: true })) });
     const catalog = await runtime.cli.invoke(request('commands.list'), remote) as Array<{ name: string }>;
     expect(catalog.some((item) => item.name === 'agent.settings.update')).toBe(false);

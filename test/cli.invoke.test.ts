@@ -47,8 +47,7 @@ describe('cli.invoke', () => {
     let round = 0;
     const complete: NonNullable<SkillLoopOptions['complete']> = async () => {
       round += 1;
-      if (round === 1) return call('loadSkill', { name: 'development' });
-      if (round === 2) return call('jobs_run', { text: 'hi' });
+      if (round === 1) return call('jobs_run', { text: 'hi' });
       return { content: 'done' };
     };
 

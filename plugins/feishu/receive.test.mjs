@@ -27,7 +27,7 @@ it('dispatches two adjacent raw private messages as distinct turns', async () =>
   const sendText = vi.fn(() => ({ accepted: true }));
   const disposers = [];
   try {
-    await feishuPlugin.activate({ storage, windowKind: 'pet', subscriptions: { add: fn => disposers.push(fn) }, host: { ai: { openChannel: () => ({ sendText, dispose() {}, onResponse: () => () => {} }) } } });
+    await feishuPlugin.activate({ manifest: feishuPlugin.manifest, storage, windowKind: 'pet', subscriptions: { add: fn => disposers.push(fn) }, host: { ai: { openChannel: () => ({ sendText, dispose() {}, onResponse: () => () => {} }) } } });
     await vi.waitFor(() => expect(storage.get('connection')).toBe('connected'));
     for (const id of ['one', 'two', 'two', 'three']) {
       await dispatcher.invoke({ schema: '2.0', header: { event_type: 'im.message.receive_v1', event_id: `event_${id}` }, event: {

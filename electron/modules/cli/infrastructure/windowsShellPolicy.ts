@@ -15,8 +15,8 @@ const pathCommands = {
 export const WINDOWS_SHELL_COMMANDS = [...Object.keys(pathCommands),
   'Get-Location', 'Get-PSDrive', 'Get-Date', 'Get-Process', 'Get-Service', 'Select-Object',
   'Where-Object', 'Sort-Object', 'Measure-Object', 'Format-Table', 'Format-List', 'Out-String', 'ConvertTo-Json', 'Write-Output'];
-export const SHELL_CONTENT_DENIED = 'shell.run 该路径不在可读目录中';
-export interface ShellAccess { roots: string[]; denied: string[] }
+export const SHELL_CONTENT_DENIED = 'powershell 该路径不在可读目录中';
+export interface ShellAccess { roots: string[]; denied: string[]; strictPaths?: boolean; cwd?: string }
 const psQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 const psList = (values: string[]): string => values.map(psQuote).join(', ');
 
@@ -27,6 +27,7 @@ $ProgressPreference = 'SilentlyContinue'
 $OutputEncoding = [Console]::OutputEncoding
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
+${access.cwd ? `Set-Location -LiteralPath ${psQuote(access.cwd)}` : ''}
 $script:ShellReadRoots = @(${psList(access.roots)})
 $script:ShellDenied = @(${psList(access.denied)})
 function Test-ShellUnder($full, $roots) {
@@ -53,6 +54,7 @@ function Get-CheckedPath([string]$value, [bool]$read) {
     catch [IO.FileNotFoundException] { continue }
     catch [IO.DirectoryNotFoundException] { continue }
     if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw '${SHELL_CONTENT_DENIED}' }
+    if ((Microsoft.PowerShell.Management\Get-Item -LiteralPath $item -Force).LinkType -eq 'HardLink') { throw '${SHELL_CONTENT_DENIED}' }
   }
   return $full
 }
@@ -63,7 +65,7 @@ $script:NativeCommands = @{}
 function Invoke-GuardedCommand($name, $bound) {
   $mode, $fields = $script:PathRules[$name]; $native = $script:NativeCommands[$name]; $argsMap = @{}
   foreach ($key in $bound.Keys) {
-    if ($key -notin $fields.Split(' ')) { throw ('shell.run parameter not allowed: ' + $key) }
+    if ($key -notin $fields.Split(' ')) { throw ('powershell parameter not allowed: ' + $key) }
     $argsMap[$key] = $bound[$key]
   }
   if ($argsMap.ContainsKey('InputObject')) {
@@ -74,7 +76,7 @@ function Invoke-GuardedCommand($name, $bound) {
   $paths = if ($argsMap.ContainsKey($key)) { $argsMap[$key] } else { '.' }
   $argsMap.Remove($key)
   foreach ($candidate in $paths) {
-    $checked = Get-CheckedPath $candidate ($mode -eq 'read')
+    $checked = Get-CheckedPath $candidate (${access.strictPaths ? '$true' : "$mode -eq 'read'"})
     if ($mode -eq 'join' -or $mode -eq 'split') {
       $argsMap.Path = $checked
       if ($mode -eq 'join') { $null = Get-CheckedPath ([IO.Path]::Combine($checked, $argsMap.ChildPath)) $false }
@@ -106,25 +108,25 @@ try {
   $tokens = $null
   $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
   if ($parseErrors.Count) { throw ('Invalid PowerShell syntax: ' + $parseErrors[0].Message) }
-  if ($ast.ScriptRequirements) { throw 'shell.run blocked syntax: #requires' }
+  if ($ast.ScriptRequirements) { throw 'powershell blocked syntax: #requires' }
   foreach ($node in $ast.FindAll({ param($n) $true }, $true)) {
-    if ($node.GetType().Name -notin $allowedNodes) { throw ('shell.run blocked syntax: ' + $node.GetType().Name) }
+    if ($node.GetType().Name -notin $allowedNodes) { throw ('powershell blocked syntax: ' + $node.GetType().Name) }
     if ($node -is [System.Management.Automation.Language.CommandParameterAst]) {
       $paramName = $node.ParameterName
       foreach ($reserved in @('OutVariable','ErrorVariable','WarningVariable','InformationVariable','PipelineVariable','ov','ev','wv','iv','pv')) {
-        if ($reserved.StartsWith($paramName, [StringComparison]::OrdinalIgnoreCase)) { throw ('shell.run parameter not allowed: ' + $paramName) }
+        if ($reserved.StartsWith($paramName, [StringComparison]::OrdinalIgnoreCase)) { throw ('powershell parameter not allowed: ' + $paramName) }
       }
     }
     if ($node -is [System.Management.Automation.Language.CommandAst]) {
       $name = $node.GetCommandName()
       if ($node.InvocationOperator -ne 'Unknown' -or $name -notin $allowed) {
-        throw ('shell.run command not allowed: ' + $name)
+        throw ('powershell command not allowed: ' + $name)
       }
     }
     if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) {
       $name = $node.VariablePath.UserPath
       if ($node.Splatted -or $name -like 'env:*' -or $name -notin @('HOME', 'PWD', 'Desktop', 'Documents', 'true', 'false', 'null')) {
-        throw ('shell.run variable not allowed: ' + $name)
+        throw ('powershell variable not allowed: ' + $name)
       }
     }
   }

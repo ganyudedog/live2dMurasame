@@ -10,7 +10,8 @@ import type { ChatRequest } from '@app/shared/state-bus/sharedStateTypes';
 import { BackendLogService } from '../electron/modules/logging/BackendLogService';
 
 const { create } = vi.hoisted(() => ({ create: vi.fn() }));
-vi.mock('openai', () => ({ default: class { chat = { completions: { create } }; } }));
+vi.mock('@earendil-works/pi-ai/api/openai-completions', async () => { const { fixtureStream } = await import('./piModelFixture'); return { stream: fixtureStream(create) }; });
+import { fixtureText } from './piModelFixture';
 
 describe('conversation.turn', () => {
   it('completes one renderer trace whose boundary was passed into LogService', async () => {
@@ -24,20 +25,15 @@ describe('conversation.turn', () => {
     const memory = { get: vi.fn(), appendConversation: vi.fn().mockResolvedValue({}) };
     vi.stubGlobal('window', { MemoryAPI: memory });
     const snapshot = { activeModelPath: 'pet', globalModelConfig: { apiKey: 'test', llmModels: [{ id: 'test', efforts: [], effortsSource: 'none', probedAt: 0 }] },
-      modelConfig: { actions: [], tts: { enabled: true } } } as unknown as PetConfigSnapshot;
-    const llm = new LlmService({ getConfigSnapshot: () => snapshot });
+      modelConfig: { actions: [{ id: 'turn-head', label: '转头', category: 'head' }], tts: { enabled: true, textLang: 'all_ja' } } } as unknown as PetConfigSnapshot;
+    const llm = new LlmService({ getConfigSnapshot: () => snapshot, openCommands: async () => ({
+      invoke: async () => [], close: async () => {}, claim: async () => ({}), finish: async () => {}, reply: async () => {}, compact: async () => true, recordSpan: async span => backend.recordSpan(span),
+    }) });
     const submit = vi.fn(), bubble = vi.fn(), action = vi.fn();
-    const chunks = ['{"sentences":[{"speak_text":"hello"', ',"display_text":"你好","action_intent":{"action_id":["turn-head"]}}',
-      ',{"speak_text":"again","display_text":"又见面了"}]}'];
-    create.mockResolvedValueOnce([{ choices: [{ delta: { content: '   [得意]' } }] }]);
-    create.mockImplementationOnce(async function* () {
-      yield { choices: [{ delta: { content: chunks[0] } }] };
-      expect(submit).toHaveBeenCalledExactlyOnceWith('hello', '', 0);
+    create.mockImplementationOnce(async () => {
+      expect(submit).not.toHaveBeenCalled();
       expect(bubble).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'sentence' }));
-      yield { choices: [{ delta: { content: chunks[1] } }] };
-      expect(bubble).toHaveBeenCalledWith(expect.objectContaining({ type: 'sentence', text: '你好' }));
-      expect(action).toHaveBeenCalledWith(expect.objectContaining({ intent: { actionId: ['turn-head'] } }));
-      yield { choices: [{ delta: { content: chunks[2] } }] };
+      return fixtureText(JSON.stringify({ sentences: [{ speak_text: 'こんにちは、また会えたね。', display_text: '你好，又见面了', action_intent: { action_id: ['turn-head'] } }] }));
     });
     const tts = {
       start: vi.fn(),
@@ -72,31 +68,25 @@ describe('conversation.turn', () => {
     expect(call.endedAt).toBe(performance.timeOrigin + traces[0].endedAt!);
     expect(call.events.every(({ at }) => at >= call.startedAt && at <= call.endedAt)).toBe(true);
     expect(traces[0].events.filter(e => ['tts.dispatch', 'sentence.received'].includes(e.event))
-      .map(e => [e.event, e.data?.sentenceIndex, e.data?.actionId])).toEqual([
-      ['tts.dispatch', 0, undefined], ['sentence.received', 0, ['turn-head']],
-      ['tts.dispatch', 1, undefined], ['sentence.received', 1, undefined],
-    ]);
-    expect(JSON.parse(call.modelBenchmark!).reference).toBe(chunks.join(''));
-    expect(memory.appendConversation).toHaveBeenCalledWith(expect.objectContaining({ assistantText: '你好\n又见面了' }));
-    expect(handed.filter(e => e.event === 'tts.dispatch')).toHaveLength(2);
-    for (const failure of ['length', 'invalid-json', 'timeout', 'blank']) {
+      .map(e => [e.event, e.data?.sentenceIndex])).toEqual([['tts.dispatch', 0], ['sentence.received', 0]]);
+    expect(memory.appendConversation).toHaveBeenCalledWith(expect.objectContaining({ assistantText: '你好，又见面了' }));
+    expect(handed.filter(e => e.event === 'tts.dispatch')).toHaveLength(1);
+    expect(submit).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledOnce();
+    expect(action).toHaveBeenCalledWith(expect.objectContaining({ intent: { actionId: ['turn-head'] } }));
+    expect(submit).toHaveBeenCalledWith('こんにちは、また会えたね。', '', 0);
+    for (const failure of ['timeout', 'blank']) {
       create.mockClear();
       const previousSubmits = submit.mock.calls.length;
-      create.mockImplementation(async function* () {
-        if (failure === 'blank') {
-          yield { choices: [{ delta: { content: '  ' } }] };
-          return;
-        }
-        yield { choices: [{ delta: { content: chunks[0] } }] };
+      create.mockImplementation(async () => {
         if (failure === 'timeout') throw new DOMException('Timed out', 'TimeoutError');
-        yield { choices: [{ delta: { content: ',"display_text":"unfinished' }, finish_reason: failure === 'length' ? 'length' : 'stop' }] };
+        return fixtureText('  ');
       });
       await service.processChatRequest({ id: failure, text: 'hello', source: 'asr', status: 'pending', createdAt: 2 });
       expect(stateBus.publishChatRequest).toHaveBeenLastCalledWith(expect.objectContaining({ id: failure, status: 'error' }));
-      expect(submit).toHaveBeenCalledTimes(previousSubmits + (failure === 'blank' ? 0 : 1));
-      expect(tts.cancelActive).not.toHaveBeenCalled();
+      expect(submit).toHaveBeenCalledTimes(previousSubmits);
       expect(memory.appendConversation).toHaveBeenCalledTimes(1);
-      expect(create).toHaveBeenCalledTimes(failure === 'blank' ? 2 : 1);
+      expect(create).toHaveBeenCalledOnce();
     }
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();

@@ -46,10 +46,11 @@ export const napCatPlugin: NapCatPluginDefinition = {
       if (registered.has(id)) return;
       registered.add(id);
       context.subscriptions.add(reminders.registerChannel(id, (record, signal) => record.channel.kind === 'channel' && record.channel.source === `plugin:${context.manifest.id}`
-        ? client.deliverReminder(record, signal) : false));
+        ? client.deliverReminder(record, signal) : false, 'qq'));
     };
     const client = new NapCatClient({
       ai, logger: context.logger, settings, storage: context.storage, directory,
+      source: `plugin:${context.manifest.id}`,
       onChannel: register,
       onReminderReceipt: id => reminders.confirmDelivery(id, true),
       onStatus: status => {

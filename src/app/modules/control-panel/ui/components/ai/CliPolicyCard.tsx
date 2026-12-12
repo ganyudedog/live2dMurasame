@@ -88,8 +88,8 @@ export const CliPolicyCard = observer(function CliPolicyCard() {
       actions={saving
         ? <StatusDot tone="warning" pulse>正在保存</StatusDot>
         : notice ? <StatusDot tone="success">{notice}</StatusDot> : null}>
-      <Field label="可读取内容的目录"
-        hint="shell.run 只能在这些目录里读取文件正文；一个都没有时拒绝读取。列目录不受影响。">
+      <Field label="文件工具可操作的目录"
+        hint="Pi 文件工具和 PowerShell 仅在这些目录内操作。读写、编辑和列目录都受此范围限制，应用用户数据目录始终排除。">
         <div className="space-y-1.5">
           {readRoots.length
             ? readRoots.map((directory, index) => <div className="group flex items-center gap-1.5" key={index}>

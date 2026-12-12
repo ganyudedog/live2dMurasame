@@ -34,7 +34,8 @@ it.each([false, true])('does not import host grants from an obsolete task ledger
   environment.initialize();
   fs.writeFileSync(path.join(runtime.directory, 'tasks.json'), JSON.stringify({ version: 1, calls: {}, tasks: {}, settings: { remoteSources: ['plugin:test'] } }));
   const cli = createCliModule({ directory: runtime.directory, protectedRoot: runtime.directory, log: { lineage() {} }, live2dEnvironmentService: environment,
-    modelEnvironmentService: { updateConfiguration: () => ({}), getConfiguration: () => ({}), getInteractionView: () => null },
+    modelEnvironmentService: { updateConfiguration: () => ({}), getConfiguration: () => ({}), getInteractionView: () => null,
+      getMemory: () => ({ coreText: '' }), loadRecentMemoryTurns: () => ({ turns: [] }), recallMemoryEpisodes: () => ({ matches: [] }) },
     sendAll: vi.fn(), publishSnapshot: vi.fn(),
   });
   try {

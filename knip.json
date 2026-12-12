@@ -7,7 +7,8 @@
         "index.html",
         "electron/preload.mts",
         "electron/tests/preloadSmoke.mjs",
-        "scripts/**/*.mjs"
+        "scripts/**/*.mjs",
+        "eval/provider.ts"
       ],
       "project": ["src/**", "electron/**", "shared/**", "scripts/**"]
     }

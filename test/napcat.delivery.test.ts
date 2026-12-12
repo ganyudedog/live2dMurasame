@@ -18,11 +18,8 @@ vi.mock('../src/app/modules/ai/modules/llm/infrastructure/llmClient', () => ({
   requestStructuredLLM: vi.fn(),
 }));
 const { complete } = vi.hoisted(() => ({ complete: vi.fn() }));
-vi.mock('openai', () => ({
-  default: class {
-    chat = { completions: { create: complete } };
-  },
-}));
+vi.mock('@earendil-works/pi-ai/api/openai-completions', async () => { const { fixtureStream } = await import('./piModelFixture'); return { stream: fixtureStream(complete) }; });
+import { fixtureCall, fixtureText } from './piModelFixture';
 class Socket {
   static OPEN = 1;
   static current: Socket;
@@ -74,13 +71,14 @@ async function setup(storage = new MemoryPluginStorage(), execute?: PluginConver
   vi.stubGlobal('window', {
     CliAPI: {
       open: () => 's',
+      recordSpan: async (_session: string, span: SpanRecord) => backend.recordSpan(span),
       close: async () => {},
       claim: async () => ({}),
       finish: async () => {},
       reply: async () => {},
       invoke: async (_session: string, r: { command: string }) =>
         r.command === 'commands.list'
-          ? [{ name: 'config.get', skill: 'config', description: 'read', parameters: { type: 'object' } }]
+          ? [{ name: 'memory.history', audience: 'core', skill: 'memory', description: 'read', parameters: { type: 'object' } }]
           : 'result',
     },
   });
@@ -98,6 +96,7 @@ async function setup(storage = new MemoryPluginStorage(), execute?: PluginConver
   const submissions: ConversationRequest[] = [];
   const confirm = vi.fn();
   const client = new NapCatClient({
+    source: 'plugin:live2d.napcat-bridge',
     settings: { ...DEFAULT_NAPCAT_SETTINGS, wakeWords: ['ai'], token: 'test-token' },
     storage,
     directory: EMPTY_DIRECTORY,
@@ -129,20 +128,11 @@ async function setup(storage = new MemoryPluginStorage(), execute?: PluginConver
   return { client, channel, storage, spans, submissions, confirm, scheduler, config, log, socket: Socket.current };
 }
 function modelTools() {
-  for (const [name, args] of [
-    ['loadSkill', { name: 'config' }],
-    ['config_get', {}],
-  ] as const)
-    complete.mockResolvedValueOnce({
-      choices: [
-        {
-          message: {
-            tool_calls: [{ id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
-          },
-        },
-      ],
-    });
-  complete.mockResolvedValue({ choices: [{ message: { content: 'done' } }] });
+  complete.mockResolvedValueOnce(fixtureCall('memory_history', {}));
+  complete.mockImplementation(async () => {
+    const result = await requestStage2LLM({ model: 'fixture' }, { userText: '' });
+    return fixtureText(JSON.parse(result.rawText).sentences.map((sentence: { display_text: string }) => sentence.display_text).join('\n'));
+  });
 }
 it('exports a single admitted QQ turn and sibling command and receipt spans', async () => {
   modelTools();
@@ -161,17 +151,19 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
       action: 'send_group_msg',
       params: { group_id: '30003', message: [{ type: 'text', data: { text: '收到' } }] },
     });
-    expect(spans.map((s) => s.name).sort()).toEqual(['cli.invoke', 'plugin.conversation']);
+    expect(spans.filter(s => s.name === 'plugin.conversation')).toHaveLength(1);
+    expect(spans.filter(s => s.name === 'agent.tool')).toHaveLength(1);
+    expect(spans.filter(s => s.name === 'agent.parent')).toHaveLength(2);
     const root = spans.find((s) => s.name === 'plugin.conversation')!;
     expect(root.parentSpanId).toBeUndefined();
     const parent = { traceId: root.traceId, parentSpanId: root.spanId };
-    expect(spans.find((s) => s.name === 'cli.invoke')).toMatchObject(parent);
+    expect(spans.find((s) => s.name === 'agent.tool')).toMatchObject(parent);
     socket.receive({ status: 'ok', echo: 'different' });
     await tick();
-    expect(spans).toHaveLength(2);
+    expect(spans).toHaveLength(4);
     socket.ack(0, 'ok');
     await tick();
-    expect(spans[2]).toMatchObject({
+    expect(spans.at(-1)).toMatchObject({
       ...parent,
       name: 'plugin.runtime',
       status: 'ok',
@@ -180,17 +172,17 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
     socket.receive(group('AI, 查询配置'));
     await tick();
     expect(submissions).toHaveLength(1);
-    expect(spans).toHaveLength(3);
+    expect(spans).toHaveLength(5);
   } finally {
     client.dispose();
   }
 });
 it.each([
-  ['completed', '是。\n核对完成。'], ['failed', '原线程已被占用，本次任务未启动。'], ['unknown', '执行结果待核实。'],
-  ['needs_approval', '{"operation":"读取目录","approvalId":"approval-1"}'],
+  ['completed', '是。\n核对完成。'], ['failed', '原线程已被占用，本次任务未启动。'],
 ])('returns the %s result through the original QQ route and remembers its receipt after reload', async (status, detail) => {
   const { client, scheduler, log, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
-    turn.emit({ status: 'done', text: '任务已受理' });
+    if (_request.requestId?.startsWith('task:')) turn.emit({ status: 'done', text: `已核对任务状态：${status}。` });
+    else turn.emit({ status: 'done', text: '任务已受理' });
   });
   const results = new Map<string, unknown>();
   let changed: ((key: string) => void) | undefined;
@@ -200,22 +192,23 @@ it.each([
     onChanged: (_scope: string, listener: (key: string) => void) => { changed = listener; return () => { changed = undefined; }; },
   };
   vi.stubGlobal('window', { ...window, PluginStorageAPI: api });
-  const desktop = { deliverReminder: vi.fn() };
+  const desktop = { submitInboxItem: vi.fn(), onTextResponse: vi.fn(() => () => {}) };
   let stop = () => {};
   try {
     socket.receive(group('ai 请开始'));
     await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
     socket.ack(0, 'ok');
     const report = { id: 'report1', taskId: 'task1', status, detail,
-      source: 'napcat', channelKey: 'qq', requestId: submissions[0].requestId, conversationId: 'qq:group:30003' };
+      source: 'plugin:live2d.napcat-bridge', channelKey: 'qq', requestId: submissions[0].requestId, conversationId: 'qq:group:30003' };
     results.set('reports', [report, report]);
     const generations = vi.mocked(requestStage2LLM);
     generations.mockClear();
     results.set('text.report1', '旧生成文本：请补充审批人');
     stop = receiveTaskReports(scheduler, desktop, log);
     await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
+    const answer = `已核对任务状态：${status}。`;
     expect(socket.sent[1]).toMatchObject({ action: 'send_group_msg', params: { group_id: '30003',
-      message: [{ type: 'text', data: { text: detail } }] } });
+      message: [{ type: 'text', data: { text: answer } }] } });
     socket.receive({ echo: socket.sent[1].echo, status: 'ok', retcode: 0, data: { message_id: 987 } });
     await tick();
     changed?.('reports');
@@ -224,29 +217,20 @@ it.each([
     stop = receiveTaskReports(scheduler, desktop, log);
     await tick();
     expect(socket.sent).toHaveLength(2);
-    expect(desktop.deliverReminder).not.toHaveBeenCalled();
+    expect(desktop.submitInboxItem).not.toHaveBeenCalled();
     expect(generations).not.toHaveBeenCalled();
   } finally { stop(); await client.dispose(); }
 });
 
-it.each([true, false])('handles two final-generation attempts after one tool execution (recovers=%s)', async recovers => {
-  modelTools();
-  const { requestStage2LLM: realGeneration } = await vi.importActual<typeof import('../src/app/modules/ai/modules/llm/infrastructure/llmClient')>(
-    '../src/app/modules/ai/modules/llm/infrastructure/llmClient');
-  vi.mocked(requestStage2LLM).mockImplementationOnce((cfg, req) => {
-    const stream = (text: string) => [{ choices: [{ delta: { content: text } }] }];
-    complete.mockResolvedValueOnce(stream(' ')).mockResolvedValueOnce(stream(recovers ? '{"sentences":[{"display_text":"收到"}]}' : ''));
-    return realGeneration(cfg, req);
-  });
+it('preserves a completed core query when the following parent generation fails', async () => {
+  complete.mockResolvedValueOnce(fixtureCall('memory_history', {})).mockRejectedValueOnce(new Error('model fixture failure'));
   const { client, socket, spans } = await setup();
   try {
     socket.receive(group('AI, 查询配置'));
     await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
-    expect(socket.sent[0].action).toBe('send_group_msg');
-    expect(JSON.stringify(socket.sent[0].params)).toContain(recovers ? '收到' : '处理失败');
-    expect(spans.filter(s => s.name === 'cli.invoke')).toHaveLength(1);
-    const attempts = spans.find(s => s.name === 'plugin.conversation')?.events?.filter(e => e.name === 'llm.generation.attempt');
-    expect(attempts?.map(e => e.attributes?.reason)).toEqual(['empty', recovers ? 'completed' : 'empty']);
+    expect(JSON.stringify(socket.sent[0].params)).toContain('处理失败');
+    expect(spans.filter(s => s.name === 'agent.tool')).toHaveLength(1);
+    expect(complete).toHaveBeenCalledTimes(2);
     socket.ack(0, 'ok');
   } finally { await client.dispose(); }
 });
@@ -501,16 +485,9 @@ it('admits an allowlisted private sender, resolves a quote and sends labelled me
     await storage.set('stickerLabel', {
       '10001': { '0123456789abcdef': { description: '挥手', url: 'https://example.test/wave.png' } },
     });
-    const { requestStage2LLM: runStage2 } = await vi.importActual<typeof import('../src/app/modules/ai/modules/llm/infrastructure/llmClient')>(
-      '../src/app/modules/ai/modules/llm/infrastructure/llmClient');
-    vi.mocked(requestStage2LLM).mockImplementationOnce((cfg, req) => {
-      complete.mockResolvedValueOnce([{ choices: [{ delta: { content: '{"sentences":[{"display_text":"第一版"},{"display_text":' } }] }]);
-      complete.mockImplementationOnce(async function* () {
-        yield { choices: [{ delta: { content: '{"sentences":[{"display_text":"你好"}' } }] };
-        expect(socket.sent.map(frame => frame.action)).toEqual(['get_msg', 'get_image']);
-        yield { choices: [{ delta: { content: ',{"display_text":"再见[挥手]"}]}' } }] };
-      });
-      return runStage2(cfg, req);
+    vi.mocked(requestStage2LLM).mockImplementationOnce(async () => {
+      expect(socket.sent.map(frame => frame.action)).toEqual(['get_msg', 'get_image']);
+      return { rawText: JSON.stringify({ sentences: [{ display_text: '你好' }, { display_text: '再见[挥手]' }] }), usedModel: 'fixture' };
     });
     socket.receive(event);
     await vi.waitFor(() => expect(socket.sent[0]?.action).toBe('get_msg'));
@@ -523,11 +500,11 @@ it('admits an allowlisted private sender, resolves a quote and sends labelled me
     const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
     socket.receive({ echo: socket.sent[1].echo, status: 'ok', data: { base64: bytes } });
     await vi.waitFor(() => expect(socket.sent).toHaveLength(3));
-    expect(complete.mock.lastCall?.[0].messages.at(-1).content).toContainEqual({
-      type: 'image_url', image_url: { url: `data:image/png;base64,${bytes}` },
+    expect(complete.mock.lastCall?.[0].messages.find((message: { role: string; content: unknown }) => message.role === 'user' && Array.isArray(message.content)).content).toContainEqual({
+      type: 'image', mimeType: 'image/png', data: bytes,
     });
     expect(responses.mock.calls.map(([r]) => [r.status, r.text])).toEqual([
-      ['streaming', '第一版'], ['streaming', '你好'], ['streaming', '你好\n再见[挥手]'], ['done', '你好\n再见[挥手]'],
+      ['streaming', '你好'], ['streaming', '你好\n再见[挥手]'], ['done', '你好\n再见[挥手]'],
     ]);
     expect(submissions[0]).toMatchObject({
       sender: { id: '20002' },

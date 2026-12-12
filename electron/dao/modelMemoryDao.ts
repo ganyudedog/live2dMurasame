@@ -79,10 +79,12 @@ interface MemoryArchive {
   scope: string;
 }
 
-const asState = (value: unknown, fallback: MemoryState = DEFAULT_STATE as MemoryState): MemoryState => ({
-  ...fallback,
-  ...asObject(value),
-} as MemoryState);
+const asState = (value: unknown, fallback: MemoryState = DEFAULT_STATE as MemoryState): MemoryState => {
+  const { ownerSenderId, ...stored } = asObject(value);
+  // Preserve legacy room markers until the next normal save.
+  if (stored.isOwner === undefined && typeof ownerSenderId === 'string' && ownerSenderId) stored.isOwner = true;
+  return { ...fallback, ...stored } as MemoryState;
+};
 
 const safeDate = (value: unknown): string => {
   const date = new Date(finiteNumber(value) ? value : Date.now());
@@ -157,7 +159,11 @@ const archiveOf = (value: unknown): MemoryArchive | null => {
   if (!segment(source.platform) || !segment(source.id) || (source.scope !== 'group' && source.scope !== 'private')) {
     throw new Error('Invalid memory archive identity');
   }
-  return { platform: source.platform, id: source.id, scope: source.scope };
+  return {
+    platform: source.platform,
+    id: source.id,
+    scope: source.scope,
+  };
 };
 
 const ensureEpisodeArchive = (modelPath: string, archive: unknown): MemoryPaths | ArchivePaths => {
@@ -543,9 +549,24 @@ const readEpisodeView = (dir: string, date: string, today: string): EpisodeBlock
 };
 const eventTime = (block: EpisodeBlock) => block.occurredAt
   ?? (Date.parse(`${block.date}T${block.time.slice(0, 8)}+08:00`) || 0);
-const visibleArchives = (source: JsonRecord) => {
+const visibleArchives = (modelPath: string, source: JsonRecord): Array<MemoryArchive | null> => {
   const current = archiveOf(source.archive);
-  return current?.scope === 'private' && source.includePersonal === true ? [current, null] : [current];
+  if (source.includePersonal !== true || current?.scope === 'group') return [current];
+  const episodesRoot = pathsFor(modelPath).episodesDir;
+  const archives: Array<MemoryArchive | null> = current ? [current, null] : [null];
+  if (!fs.existsSync(episodesRoot)) return archives;
+  for (const platform of fs.readdirSync(episodesRoot, { withFileTypes: true })) {
+    if (!platform.isDirectory()) continue;
+    const privateRoot = path.join(episodesRoot, platform.name, 'private');
+    if (!fs.existsSync(privateRoot)) continue;
+    for (const room of fs.readdirSync(privateRoot, { withFileTypes: true })) {
+      if (!room.isDirectory() || (current?.platform.toLowerCase() === platform.name && current.id === room.name)) continue;
+      if (readState(path.join(privateRoot, room.name, 'state.json')).isOwner === true) {
+        archives.push({ platform: platform.name, scope: 'private', id: room.name });
+      }
+    }
+  }
+  return archives;
 };
 
 const messageKey = (block: EpisodeBlock, archive: MemoryArchive | null) => {
@@ -565,11 +586,12 @@ const messageKey = (block: EpisodeBlock, archive: MemoryArchive | null) => {
 
 export const loadRecentModelMemoryTurns = (modelPath: string, query: unknown = {}) => {
   const source = asObject(query);
+  const archives = visibleArchives(modelPath, source);
   const today = safeDate(Date.now());
   const count = finiteNumber(source.limit) ? Math.max(1, Math.min(10, Math.floor(source.limit))) : 10;
   const seen = new Set<string>();
   const turns: EpisodeBlock[] = [];
-  for (const archive of visibleArchives(source)) {
+  for (const archive of archives) {
     const paths = ensureEpisodeArchive(modelPath, archive);
     const state = readState(paths.statePath);
     if (pruneExpiredEpisodes(paths, Date.now(), state) > 0) writeJson(paths.statePath, state);
@@ -600,7 +622,8 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
   const speaker = source.speaker === undefined ? 'both' : source.speaker;
   const approximate = source.approximate === undefined ? false : source.approximate;
   const maxChars = source.maxChars === undefined ? MAX_EPISODE_RECALL_CHARS : Number(source.maxChars);
-  const sources = visibleArchives(source).map(identity => {
+  const identities = visibleArchives(modelPath, source);
+  const sources = identities.map(identity => {
     const paths = ensureEpisodeArchive(modelPath, identity);
     const state = identity == null ? migrateLegacyMemory(modelPath, desktopPaths(paths)) : readState(paths.statePath);
     if (pruneExpiredEpisodes(paths, Date.now(), state) > 0) writeJson(paths.statePath, state);
@@ -623,7 +646,8 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
       if (key && seen.has(key)) return false;
       if (key) seen.add(key);
       return true;
-    }).map(block => ({ ...block, origin: block.origin ?? identity ?? undefined }))).map((block) => ({
+    })
+    .map(block => ({ ...block, origin: block.origin ?? identity ?? undefined }))).map((block) => ({
     ...block,
     searchText: speaker === 'user' ? block.userText : speaker === 'assistant' ? block.assistantText : `${block.userText}\n${block.assistantText}\n${block.toolContext ?? ''}`,
   })).filter((block) => block.searchText);
@@ -695,6 +719,8 @@ export const appendModelMemoryConversation = (modelPath: string, conversation: u
   const source = asObject(conversation);
   const paths = ensureEpisodeArchive(modelPath, source.archive);
   const state = readState(paths.statePath);
+  const archive = archiveOf(source.archive);
+  if (archive?.scope === 'private' && typeof source.isOwner === 'boolean') state.isOwner = source.isOwner;
   pruneExpiredEpisodes(paths, Date.now(), state);
   if (typeof source.toolContext === 'string' && Buffer.byteLength(source.toolContext, 'utf8') > 24 * 1024) throw new Error('Tool context exceeds episode budget');
   // A retried final response must not duplicate an episode or relationship evidence.

@@ -1,0 +1,32 @@
+import type { CommandDefinition } from '../../../../../../../shared/cli/contracts';
+
+const builtinSkillInstructions: Record<string, string> = {
+  settings: '先 config.get 读取目标配置与 revision，再提交最小 patch；不要修改凭据。明确目标模型；冲突时重新读取。保存成功不代表外部服务预热成功。',
+  development: '使用文件工具和 powershell 查询实际路径。shellReadRoots 限制文件与 PowerShell 的操作范围，不授予插件工作目录权限。路径访问被拒绝时说明原因。执行插件任务时加载对应技能，由插件登记和管理工作目录。',
+};
+// Executor-owned turn inputs are declared by the command. Only model-authored arguments enter tool history.
+export function turnImageArgument(definition: CommandDefinition): string | undefined {
+  const argument = definition.turnImageArgument?.trim();
+  if (!argument) return undefined;
+  const properties = definition.parameters.properties;
+  return properties && typeof properties === 'object' && Object.hasOwn(properties, argument) ? argument : undefined;
+}
+export function modelParameters(definition: CommandDefinition) {
+  const schema = definition.parameters;
+  const argument = turnImageArgument(definition);
+  const properties = schema.properties as Record<string, unknown> | undefined;
+  if (!properties || !argument) return schema;
+  const { [argument]: _turnInput, ...visible } = properties;
+  return { ...schema, properties: visible, ...(Array.isArray(schema.required) ? { required: schema.required.filter(name => name !== argument) } : {}) };
+}
+export const skillText = (name: string, commands: CommandDefinition[]): string => {
+  const extras = commands.filter((definition) => definition.skill === name)
+    .map((definition) => definition.instructions?.trim()).filter((line): line is string => Boolean(line));
+  const builtin = builtinSkillInstructions[name] ?? '';
+  return [builtin, ...new Set(extras)].filter(Boolean).join('\n')
+    || commands.filter((definition) => definition.skill === name).map((definition) => `${definition.name}: ${definition.description}`).join('\n');
+};
+
+export const selectSkillCommands = (catalog: CommandDefinition[], allowed?: readonly string[]) => catalog.filter(item =>
+  item.audience !== 'core' && item.skill !== 'management' && (!allowed || allowed.includes(item.name)));
+export const commandToolName = (name: string) => name.startsWith('pi.') ? name.slice(3) : name.replaceAll('.', '_');

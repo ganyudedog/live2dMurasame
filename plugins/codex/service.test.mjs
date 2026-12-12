@@ -23,6 +23,17 @@ function harness() {
 }
 
 describe('Codex command', () => {
+  it('queries a task id within the bound conversation owner scope', () => {
+    const { service, storage } = harness();
+    storage.set('tasks', [
+      { id: 'group-task', owner: 'group-sender', cwd: process.cwd(), requests: [], status: 'completed', task: 'group work' },
+      { id: 'private-task', owner: 'private-owner', cwd: process.cwd(), requests: [], status: 'completed', task: 'private work' },
+    ]);
+    service.activate({ storage });
+    expect(service.list({ principalId: 'group-sender' }, 'group-task').map(row => row.id)).toEqual(['group-task']);
+    expect(service.list({ principalId: 'group-sender' }, 'private-task')).toEqual([]);
+    service.dispose();
+  });
   it('rejects invalid work before launching a process', () => {
     const { invoke, servers } = harness();
     expect(() => invoke('a')).toThrow(/CODEX_CWD_NOT_TRUSTED/);
@@ -55,6 +66,16 @@ describe('Codex command', () => {
     expect(invoke('a')).toMatchObject({ status: 'choose_task' });
     await vi.waitFor(() => expect(servers.at(-1).request).toHaveBeenCalledWith('turn/start', expect.anything()));
     servers.at(-1).done();
+  });
+  it('does not create a new row when a delegated continuation has an explicit task id', () => {
+    const { service, storage } = harness();
+    const cwd = process.cwd();
+    storage.set('directories', [cwd]);
+    const existing = { id: 'known-task', owner: 'user', cwd, requests: [], status: 'completed', task: 'original' };
+    storage.set('tasks', [existing]);
+    expect(() => service.execute({ action: 'new', taskId: 'known-task', cwd, task: 'another task' },
+      { owner: 'user' }, 'delegated', { storage })).toThrow(/taskId must use action="continue"/);
+    expect(storage.get('tasks')).toEqual([existing]);
   });
   it('returns a receipt for approvals and can only answer from a subsequent authorized turn', async () => {
     const { servers, invoke } = harness();

@@ -195,6 +195,7 @@ const PluginStorageAPI = {
 };
 
 const CliAPI = {
+  recordSpan: (session: unknown, span: unknown) => ipcRenderer.invoke('cli:span', session, span),
   open: (scope: unknown) => ipcRenderer.invoke('cli:open', scope),
   invoke: (session: unknown, request: unknown) => ipcRenderer.invoke('cli:invoke', session, request),
   close: (session: unknown) => ipcRenderer.invoke('cli:close', session),

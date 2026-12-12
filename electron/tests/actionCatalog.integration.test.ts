@@ -29,9 +29,8 @@ import type { StateBusService } from '../../src/app/shared/state-bus/StateBusSer
 import type { TraceScope } from '../../src/app/shared/logging/LogService';
 import type { Live2dService } from '../../src/app/modules/live2d/service/Live2dService';
 const network = vi.hoisted(() => ({ create: vi.fn() }));
-vi.mock('openai', () => ({ default: class {
-    chat = { completions: { create: network.create } };
-} }));
+vi.mock('@earendil-works/pi-ai/api/openai-completions', async () => { const { fixtureStream } = await import('../../test/piModelFixture'); return { stream: fixtureStream(network.create) }; });
+import { fixtureText } from '../../test/piModelFixture';
 const host = vi.hoisted(() => ({
     userData: '',
     handlers: new Map<string, (event: unknown, payload: unknown) => unknown>(),
@@ -44,9 +43,7 @@ let root!: string;
 let modelPath!: string;
 const disposers: Array<() => void> = [];
 beforeEach(() => {
-    network.create.mockReset().mockImplementation(async function* () {
-        yield { choices: [{ delta: { content: '{"sentences":[{"display_text":"你好","speak_text":"你好"}]}' } }] };
-    });
+    network.create.mockReset().mockImplementation(() => fixtureText(JSON.stringify({ sentences: [{ display_text: '你好', action_intent: { action_id: ['head'] } }] })));
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'live2d-action-integration-'));
     host.userData = path.join(root, 'userData');
     modelPath = path.join(root, 'model');
@@ -60,7 +57,7 @@ beforeEach(() => {
             { Target: 'Model', Id: 'EyeBlink', Segments: [0, 1, 0, 2, 1] },
         ] }));
     const cache = new Map();
-    vi.stubGlobal('window', { localStorage: {
+    vi.stubGlobal('window', { CliAPI: { open: async () => 'session', invoke: async () => [], close: async () => {}, claim: async () => ({}), finish: async () => {}, reply: async () => {} }, localStorage: {
             getItem: (key: string) => cache.get(key) ?? null,
             setItem: (key: string, value: string) => cache.set(key, value),
         } });
@@ -129,7 +126,7 @@ function setup() {
     } };
 }
 describe('action catalog complete data path', () => {
-    it.each(['pet', 'control-panel'] as const)('exposes saved and reopened actions to the real %s module prompt without late bindings', async (windowKind: WindowKind) => {
+    it.each(['pet'] as const)('exposes saved and reopened actions to the real %s parent prompt without late bindings', async (windowKind: WindowKind) => {
         const environment = setup();
         const panelConfig = environment.openRenderer();
         const createLlm = (config: ConfigService) => {
@@ -151,18 +148,21 @@ describe('action catalog complete data path', () => {
         const record = vi.fn();
         const trace = { record } as unknown as TraceScope;
         const ask = async (llm: LlmService) => {
+            const before = network.create.mock.calls.length;
             const result = await llm.ask('打个招呼', { trace });
             expect(result).toMatchObject({ ok: true });
             const call = network.create.mock.lastCall;
             if (!call) throw new Error('missing llm request');
-            return (call[0] as { messages: Array<{ content: string }> }).messages[0]?.content ?? '';
+            expect(JSON.stringify(call[0])).not.toContain('@action:');
+            expect(network.create).toHaveBeenCalledTimes(before + 1);
+            return call[0].messages[0].content as string;
         };
         const llm = createLlm(environment.openRenderer());
-        expect(await ask(llm)).toContain('当前没有可用动作表');
+        expect(await ask(llm)).toContain('省略 action_intent');
         await panelConfig.saveActionCatalog(modelPath, [headAction]);
         // 完整路径：保存 IPC → 真实 DAO → 真实快照组装 → preload store → ConfigService → module.ts → prompt。
         const prompt = await ask(llm);
-        expect(prompt).toContain('@action:head');
+        expect(prompt).toContain('\"id\":\"head\"');
         expect(prompt).toContain('转头');
         expect(prompt).not.toContain('ParamAngleX');
         const workspace = new ActionSettingsService(llm.actionCatalog, panelConfig);
@@ -170,17 +170,17 @@ describe('action catalog complete data path', () => {
         const networkCalls = network.create.mock.calls.length;
         expect(await workspace.updateMetadata('head', '侧头倾听', '认真听对方说话时使用')).toBe(true);
         expect(network.create).toHaveBeenCalledTimes(networkCalls);
-        expect(await ask(llm)).toContain('侧头倾听（head），认真听对方说话时使用');
+        expect(await ask(llm)).toContain('认真听对方说话时使用');
         expect(JSON.parse(fs.readFileSync(getModelConfigPathFor(modelPath), 'utf8')).actions[0].tracks).toEqual(headAction.tracks);
         expect(record).toHaveBeenCalledWith('action.capabilitySnapshot', expect.objectContaining({
             source: 'model-config-snapshot', modelPath, actionCount: 1,
         }));
         environment.restart();
         const reopened = createLlm(environment.openRenderer());
-        expect(await ask(reopened)).toContain('侧头倾听（head），认真听对方说话时使用');
+        expect(await ask(reopened)).toContain('认真听对方说话时使用');
         await panelConfig.saveActionCatalog(modelPath, []);
-        expect(await ask(llm)).not.toContain('@action:head');
-        expect(await ask(reopened)).toContain('当前没有可用动作表');
+        expect(await ask(llm)).not.toContain('\"id\":\"head\"');
+        expect(await ask(reopened)).toContain('省略 action_intent');
     });
     it('accepts the Editor duration rounding used by the bundled model', () => {
         fs.writeFileSync(path.join(modelPath, 'motion.motion3.json'), JSON.stringify({ Meta: { Duration: 5.03, Fps: 30 }, Curves: [

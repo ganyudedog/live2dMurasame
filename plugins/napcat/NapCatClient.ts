@@ -26,6 +26,8 @@ interface Options {
   storage: PluginStorage;
   settings: NapCatSettings;
   directory: BridgeDirectory;
+  /** 与 CLI 白名单相同，形如 plugin:插件 id。 */
+  source: string;
   onChannel: (id: string) => void;
   onReminderReceipt: (id: string) => void;
   onStatus: (status: BridgeRuntimeStatus) => void;
@@ -41,6 +43,8 @@ export class NapCatClient {
   private readonly outbox: Outbox;
   private channel?: ConversationChannel;
   private readonly lanes = new ConversationLanes();
+  private readonly incoming = new Map<string, Message>();
+  private incomingWrites = Promise.resolve();
   private readonly admissions = new Map<string, Admission>();
   private settings: NapCatSettings;
   private directory: BridgeDirectory;
@@ -64,6 +68,7 @@ export class NapCatClient {
       () => {
         this.connectionGeneration++;
         this.outbox.connected();
+        for (const message of this.incoming.values()) this.admit(message);
       },
       (connection) => options.onStatus({ connection, updatedAt: Date.now() }),
     );
@@ -79,6 +84,7 @@ export class NapCatClient {
     }[] = [],
   ) {
     await this.outbox.restore();
+    for (const message of await this.options.storage.get<Message[]>('onebot.inbox', []) ?? []) this.incoming.set(message.requestId, message);
     if (this.stopped) return;
     this.openChannel();
     for (const record of pendingReminders) {
@@ -90,11 +96,11 @@ export class NapCatClient {
   }
   private openChannel() {
     const channel = this.options.ai.openChannel({
-      source: 'napcat',
+      source: this.options.source,
       deliverReport: async report => {
         if (!this.account || !report.requestId.startsWith(this.account + ':') || this.blocked(report.conversationId)) return 'pending';
         return this.outbox.deliverReport({ id: report.id, conversationId: report.conversationId,
-          message: [{ type: 'text', data: { text: report.text } }] });
+          message: [{ type: 'text', data: { text: report.text } }], parent: report.trace });
       },
       conversationId: 'qq',
       interaction: normalizeInteractionSettings(this.settings),
@@ -138,6 +144,10 @@ export class NapCatClient {
     }
     const message = readMessage(frame, this.settings.wakeWords, privateUserAllowlist(this.directory));
     if (!message || !this.channel || this.stopped) return;
+    this.admit(message);
+  }
+  private admit(message: Message): void {
+    if (this.stopped || !this.channel) return;
     const policy = normalizeInteractionSettings(this.settings);
     if (
       this.admissions.has(message.requestId) ||
@@ -146,14 +156,26 @@ export class NapCatClient {
       return;
     const admission: Admission = { message, stickers: [] };
     this.admissions.set(message.requestId, admission);
-    void this.lanes
-      .run(message.conversationId, policy.mode !== 'interrupt', () => this.submit(admission))
+    this.incoming.set(message.requestId, message);
+    void this.saveIncoming().then(() => this.lanes
+      .run(message.conversationId, policy.mode !== 'interrupt', () => this.submit(admission)))
       .catch(() => this.options.logger.error('message.submit.failed'))
-      .finally(() => {
+      .finally(async () => {
+        if (!this.stopped && await this.outbox.hasReply(message.requestId)) {
+          this.incoming.delete(message.requestId);
+          await this.saveIncoming();
+        }
         this.admissions.delete(message.requestId);
         this.refreshChannel();
       });
   }
+  private saveIncoming(): Promise<void> {
+    const snapshot = [...this.incoming.values()];
+    const write = this.incomingWrites.then(() => this.options.storage.set('onebot.inbox', snapshot));
+    this.incomingWrites = write.catch(() => {});
+    return write;
+  }
+
   private async refreshStickers(account: string) {
     this.account = account;
     const generation = this.connectionGeneration;
@@ -211,7 +233,7 @@ export class NapCatClient {
     if (this.stopped || (await this.outbox.hasReply(message.requestId))) return;
     this.account = message.self;
     admission.stickers = await this.labeledStickers(message.self);
-    const relationship = message.archive.scope === 'private' && message.sender.id === this.directory.ownerUserId
+    const relationship = message.sender.id === this.directory.ownerUserId
       ? await this.options.ai.getRelationship?.().catch(() => null)
       : null;
     const quoted = message.replyId
@@ -377,8 +399,11 @@ export class NapCatClient {
       const scene = this.settings.systemPrompt.trim();
       const accepted = channel.sendText({
         text: task, requestId, conversationId, interactionKey: conversationId,
+        inboxKind: 'reminder', reminderId: record.id,
         ...(scene ? { systemPrompt: scene } : {}),
         ...(sender ? { sender } : {}),
+        isOwner: Boolean(sender?.id && sender.id === this.directory.ownerUserId),
+        ...(record.history?.archive ? { memoryArchive: record.history.archive } : {}),
       });
       if (!accepted.accepted) finish(() => reject(Error('频道未收下')));
     });

@@ -1,5 +1,6 @@
 import { parseActionIntent } from '../../../../live2d/modules/actions/domain/schema';
-import { sentenceSchema, stage2LlmReplySchema } from './schema';
+import { sentenceSchema } from './schema';
+import { CoreOutputStreamParser, coreOutputSchema } from './coreOutput';
 import type { ActionIntentInput, ActionSelection } from '../../../../live2d/modules/actions/domain/types';
 import type { Stage2LLMReply } from './types';
 
@@ -28,6 +29,9 @@ export interface ParsedActionDiagnostic {
 /** 每次请求独立使用：只扫描新增字符，完整字符串就绪后立即产出，整句完成后再提交句子。 */
 export class SentenceStreamParser {
   private nextSentenceIndex = 0;
+  private projectedItems = 0;
+  private pendingEvents: SentenceStreamEvent[] = [];
+  private readonly fields: CoreOutputStreamParser;
   private sentenceIndex: number | null = null;
   private record = '';
   private depth = 0;
@@ -44,6 +48,14 @@ export class SentenceStreamParser {
 
   constructor(onActionDiagnostic?: (diagnostic: ParsedActionDiagnostic) => void) {
     this.onActionDiagnostic = onActionDiagnostic;
+    this.fields = new CoreOutputStreamParser({
+      delta: (field, _index, text, first) => {
+        if (field !== 'sentences') return;
+        if (first) this.pendingEvents.push(...this.pushSentences(this.projectedItems++ ? ',' : '{"sentences":['));
+        this.pendingEvents.push(...this.pushSentences(text));
+      },
+      item: () => {},
+    });
   }
 
   /** 流结束时记录被截断的动作对象，不尝试猜测或修复其所属句子。 */
@@ -54,6 +66,11 @@ export class SentenceStreamParser {
   }
 
   push(deltaText: string): SentenceStreamEvent[] {
+    this.fields.push(deltaText);
+    return this.pendingEvents.splice(0);
+  }
+
+  private pushSentences(deltaText: string): SentenceStreamEvent[] {
     const events: SentenceStreamEvent[] = [];
     for (const char of deltaText) {
       if (!this.depth) {
@@ -163,7 +180,7 @@ export class SentenceStreamParser {
 
 export const parseStage2Reply = (rawText: string): Stage2LLMReply => {
   try {
-    const { sentences } = stage2LlmReplySchema.parse(JSON.parse(rawText));
+    const { sentences = [] } = coreOutputSchema.parse(JSON.parse(rawText));
     return {
       display_text: sentences.map(item => item.display_text).join('\n'),
       speak_text: sentences.map(item => item.speak_text ?? '').join(''),

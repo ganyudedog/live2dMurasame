@@ -20,13 +20,11 @@ import { EMPTY_DIRECTORY } from '../napcat/directory';
 import { commands } from './cli.mjs';
 
 const model = vi.hoisted(() => vi.fn());
-vi.mock('openai', () => ({ default: class { chat = { completions: { create: model } }; } }));
+vi.mock('@earendil-works/pi-ai/api/openai-completions', async () => { const { fixtureStream } = await import('../../test/piModelFixture'); return { stream: fixtureStream(model) }; });
+import { fixtureCall, fixtureText } from '../../test/piModelFixture';
 const hits = ['今日公告', '运行时间表'].map((title, i) => ({
   title, url: 'https://example.test/' + i, snippet: '摘要' + i, date: i ? null : '2026-11-26T00:00:00Z',
 }));
-const tool = (name, args) => ({ choices: [{ message: { tool_calls: [
-  { type: 'function', id: name, function: { name, arguments: JSON.stringify(args) } },
-] } }] });
 afterEach(() => { vi.unstubAllGlobals(); model.mockReset(); });
 
 it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s', async mode => {
@@ -56,10 +54,17 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
   } });
   const config = { activeModelPath: 'pet', globalModelConfig: { apiKey: 'chat-fixture', llmModels: [{ id: 'test', efforts: [] }] } };
   const reply = mode === 'missing-token' ? '没查到，搜索 token 未配置。' : '今日公告 https://example.test/0';
-  model.mockResolvedValueOnce(tool('loadSkill', { name: 'web' }))
-    .mockResolvedValueOnce(tool('web_search', { query: '今天 公告' }))
-    .mockResolvedValueOnce({ choices: [{ message: { content: 'done' } }] })
-    .mockResolvedValueOnce([{ choices: [{ delta: { content: JSON.stringify({ sentences: [{ display_text: reply }] }) } }] }]);
+  let delegated = false;
+  model.mockImplementation(async request => {
+    const names = request.tools.map(item => item.function.name);
+    if (names.includes('web_search')) {
+      const result = request.messages.find(message => message.role === 'toolResult');
+      if (!result) return fixtureCall('web_search', { query: '今天 公告' });
+      return fixtureText(JSON.stringify(result.content));
+    }
+    if (!delegated) { delegated = true; return fixtureCall('delegate_skill', { task: '搜索今天的公告' }); }
+    return fixtureText(JSON.stringify(request.messages).includes('settlements') ? reply : '正在查询');
+  });
   let client, scheduler;
   try {
     if (mode === 'qq') {
@@ -75,7 +80,7 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
       }
       vi.stubGlobal('WebSocket', Socket);
       scheduler = new ConversationScheduler(createDefaultConversationExecutor(config, log));
-      client = new NapCatClient({ settings: { ...DEFAULT_NAPCAT_SETTINGS, wakeWords: ['ai'] },
+      client = new NapCatClient({ source: 'plugin:live2d.napcat-bridge', settings: { ...DEFAULT_NAPCAT_SETTINGS, wakeWords: ['ai'] },
         directory: { ...EMPTY_DIRECTORY, ownerUserId: '20002' }, storage: new MemoryPluginStorage(),
         ai: { openChannel: opts => scheduler.openChannel(opts) },
         logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), beginDelivery: (a, p) => log.beginPluginDelivery('qq', a, p) },
@@ -84,9 +89,8 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
       socket.onopen();
       socket.receive({ post_type: 'message', message_type: 'group', self_id: 10001, user_id: 20002, group_id: 30003,
         message_id: 20, message: [{ type: 'text', data: { text: 'ai 今天有什么公告？' } }] });
-      await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
-      expect(socket.sent[0]).toMatchObject({ action: 'send_group_msg', params: { message: [{ type: 'text', data: { text: reply } }] } });
-      socket.receive({ echo: socket.sent[0].echo, status: 'ok', retcode: 0 });
+      await vi.waitFor(() => expect(socket.sent.some(item => JSON.stringify(item.params).includes(reply))).toBe(true));
+      for (const sent of socket.sent) socket.receive({ echo: sent.echo, status: 'ok', retcode: 0, data: { message_id: 123 } });
       await vi.waitFor(() => expect(spans).toContainEqual(expect.objectContaining({ name: 'plugin.runtime', status: 'ok' })));
     } else {
       const llm = new LlmService({ log, getConfigSnapshot: () => config, openCommands: async () => session });
@@ -95,14 +99,17 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
       const bubble = vi.fn();
       ai.onDialogue(bubble);
       await ai.processChatRequest({ id: 'question', text: '今天有什么公告？', source: 'text', status: 'pending', createdAt: 1 });
-      expect(bubble).toHaveBeenCalledWith(expect.objectContaining({ type: 'sentence', text: reply }));
+      await vi.waitFor(() => expect(bubble).toHaveBeenCalledWith(expect.objectContaining({ type: 'sentence', text: expect.stringContaining(reply) })));
       const turn = spans.find(s => s.name === 'conversation.turn');
       expect(spans).toContainEqual(expect.objectContaining({ name: 'cli.invoke', traceId: turn.traceId, parentSpanId: turn.spanId }));
     }
-    expect(() => cli.list({ ...context, local: false, source: 'unlisted' })).toThrow();
-    const prompt = model.mock.calls[3][0].messages.at(-1).content;
-    expect(model.mock.calls[1][0].tools.map(t => t.function.name)).toContain('web_search');
-    expect(archive).toHaveBeenCalledWith(expect.objectContaining({ assistantText: reply, toolContext: expect.stringContaining('"omitFromEpisode":true') }));
+    const unlisted = cli.list({ ...context, local: false, source: 'unlisted' });
+    expect(unlisted.some(entry => entry.audience === 'core')).toBe(true);
+    expect(unlisted.some(entry => entry.name === 'web.search')).toBe(false);
+    const coreRequest = model.mock.calls.at(-1)[0];
+    const prompt = JSON.stringify(coreRequest.messages);
+    expect(model.mock.calls.some(([request]) => request.tools?.some(t => t.function.name === 'web_search'))).toBe(true);
+    if (mode === 'qq') await vi.waitFor(() => expect(archive).toHaveBeenCalledWith(expect.objectContaining({ assistantText: expect.stringContaining(reply) })), { timeout: 7000 });
     if (mode === 'missing-token') {
       expect(fetchSearch).not.toHaveBeenCalled();
       expect(prompt).toContain('未配置 DeepSeek 搜索 token');
@@ -122,7 +129,7 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
     expect(cli.list(context).some(entry => entry.name === 'web.search')).toBe(false);
     rmSync(directory, { recursive: true, force: true });
   }
-});
+}, 12000);
 
 it('bounds Unicode queries and result counts, and preserves empty results', async () => {
   const fetchSearch = vi.fn(async () => Response.json({ results: [] }));

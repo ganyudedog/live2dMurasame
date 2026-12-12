@@ -28,6 +28,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 interface RuntimeCliCommand {
+  audience: 'core' | 'skill';
   name: string;
   skill: string;
   description: string;
@@ -35,6 +36,7 @@ interface RuntimeCliCommand {
   omitFromEpisode?: boolean;
   journalExcludedArgs?: readonly string[];
   turnImageArgument?: string;
+  taskIdArgument?: string;
   parameters: Record<string, unknown>;
   localOnly?: boolean;
   execute: (args: Record<string, unknown>, context: unknown, invocationId: string, host: RuntimeCliHost) => unknown;
@@ -74,12 +76,14 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
     const parameters = isRecord(item.parameters) ? item.parameters : { type: 'object', additionalProperties: false };
     return [{
       name: item.name,
+      audience: item.audience === 'core' ? 'core' : 'skill',
       skill: item.skill,
       description: item.description,
       ...(typeof item.instructions === 'string' ? { instructions: item.instructions } : {}),
       ...(item.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
       ...(Array.isArray(item.journalExcludedArgs) && item.journalExcludedArgs.every((key): key is string => typeof key === 'string') ? { journalExcludedArgs: item.journalExcludedArgs } : {}),
       ...(typeof item.turnImageArgument === 'string' ? { turnImageArgument: item.turnImageArgument } : {}),
+      ...(typeof item.taskIdArgument === 'string' ? { taskIdArgument: item.taskIdArgument } : {}),
       parameters,
       ...(item.localOnly === true ? { localOnly: true } : {}),
       execute: item.execute as RuntimeCliCommand['execute'],
@@ -131,12 +135,14 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
       const known = new Set<string>();
       for (const command of readCommands(loaded)) {
         removers.push(cli.registerExternal(entry.id, command.name, {
+          audience: command.audience,
           skill: command.skill,
           description: command.description,
           ...(command.instructions ? { instructions: command.instructions } : {}),
           ...(command.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
           ...(command.journalExcludedArgs?.length ? { journalExcludedArgs: command.journalExcludedArgs } : {}),
           ...(command.turnImageArgument ? { turnImageArgument: command.turnImageArgument } : {}),
+          ...(command.taskIdArgument ? { taskIdArgument: command.taskIdArgument } : {}),
           ...(command.localOnly ? { localOnly: true } : {}),
           parameters: command.parameters,
           schema: { parse: (value: unknown) => parseJsonSchemaArgs(command.parameters, value) },
@@ -147,10 +153,12 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
               sink: (span) => log.recordSpan?.(span), known,
             }) : undefined;
             const captureReturnRoute = () => {
-              const route = { source: context.source, conversationId: context.conversationId, requestId: context.requestId,
-                channelKey: context.channelKey, trace: context.trace };
+              const route = { source: context.source, conversationId: context.conversationId, requestId: context.originRequestId ?? context.requestId,
+                ...(context.originRequestId ? { dispatchId: context.requestId } : {}),
+                channelKey: context.channelKey, senderId: context.senderId, verifiedPrivateOwner: context.verifiedPrivateOwner,
+                memoryArchive: context.memoryArchive, trace: context.trace };
               const routeId = createHash('sha256').update(JSON.stringify([entry.id, context.owner, route.source,
-                route.conversationId, route.requestId])).digest('hex');
+                route.conversationId, route.requestId, route.dispatchId])).digest('hex');
               storage.set('kernel.routes', entry.id + '.' + routeId, route);
               return routeId;
             };

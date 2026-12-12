@@ -73,6 +73,46 @@ describe('Markdown model memory persistence', () => {
     } finally { vi.restoreAllMocks(); }
   });
 
+  it('merges marked owner rooms across platforms without inferring ownership from senders', () => {
+    const ownerId = 'owner-42';
+    const now = Date.now();
+    const oldPrivate = { platform: 'qq', scope: 'private', id: 'old-room' };
+    const currentPrivate = { platform: 'feishu', scope: 'private', id: 'current-room' };
+    appendModelMemoryConversation(modelPath, {
+      at: now - 2000, requestId: 'desktop-turn', userText: '桌面侧历史关键词', assistantText: '桌面回复',
+    });
+    appendModelMemoryConversation(modelPath, {
+      at: now - 1000, requestId: 'legacy-private-turn', sender: { id: ownerId }, userText: '旧私聊历史关键词', assistantText: '旧私聊回复', archive: oldPrivate,
+    });
+    appendModelMemoryConversation(modelPath, {
+      requestId: 'current-private-turn', sender: { id: 'feishu-owner' }, isOwner: true, userText: '当前私聊历史关键词', assistantText: '当前私聊回复', archive: currentPrivate,
+    });
+
+    const oldRoomState = path.join(getModelConfigDirFor(modelPath), 'memory', 'episodes', 'qq', 'private', 'old-room', 'state.json');
+    const legacy = JSON.stringify({ ...JSON.parse(fs.readFileSync(oldRoomState, 'utf8')), ownerSenderId: ownerId });
+    fs.writeFileSync(oldRoomState, legacy);
+    appendModelMemoryConversation(modelPath, {
+      archive: { ...oldPrivate, id: 'other-room' }, sender: { id: 'feishu-owner' }, userText: '无关历史关键词', assistantText: '其他回复',
+    });
+    const recent = loadRecentModelMemoryTurns(modelPath, { archive: currentPrivate, includePersonal: true }).turns;
+    expect(recent.map(turn => turn.userText)).toEqual(['桌面侧历史关键词', '旧私聊历史关键词', '当前私聊历史关键词']);
+    expect(loadRecentModelMemoryTurns(modelPath, { includePersonal: true }).turns.map(turn => turn.userText))
+      .toEqual(['桌面侧历史关键词', '旧私聊历史关键词', '当前私聊历史关键词']);
+
+    const recalled = recallModelMemoryEpisodes(modelPath, {
+      archive: currentPrivate, includePersonal: true, dates: recent.map(turn => turn.date), query: '历史关键词',
+    });
+    expect(recalled.text).toContain('桌面侧历史关键词');
+    expect(recalled.text).toContain('旧私聊历史关键词');
+    expect(recalled.text).toContain('当前私聊历史关键词');
+    expect(recalled.text).not.toContain('无关历史关键词');
+    expect(fs.readFileSync(oldRoomState, 'utf8')).toBe(legacy);
+    appendModelMemoryConversation(modelPath, { archive: oldPrivate, isOwner: true, userText: '再聊', assistantText: '好' });
+    const saved = JSON.parse(fs.readFileSync(oldRoomState, 'utf8'));
+    expect(saved.isOwner).toBe(true);
+    expect(saved).not.toHaveProperty('ownerSenderId');
+  });
+
   it('omits only command-declared transient observations from the saved episode', () => {
     const transient = { command: 'sample.lookup', omitFromEpisode: true, result: '只用于本轮的原文' };
     const retained = { command: 'sample.save', result: 'saved' };

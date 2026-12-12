@@ -1,8 +1,9 @@
 import { Cron } from 'croner';
+import { ConversationInbox, type ConversationInboxItem } from '../llm/infrastructure/ConversationInbox';
 import { applyCountdown, calendarDate, countdownDeadline, cronFor, foldCountdown, nextTime, parseReminder, startOfNextDate, type ReminderToolRequest } from './reminderPlan';
 export type ReminderChannel =
   | { kind: 'desktop' }
-  | { kind: 'channel'; channelId: string; source: string; conversationId: string; requestId?: string };
+  | { kind: 'channel'; channelId: string; source: string; conversationId: string; requestId?: string; isOwner?: boolean };
 
 export type ReminderChannelDelivery = (
   record: ReminderRecord,
@@ -68,7 +69,8 @@ const writeStored = (items: StoredReminder[]): void => localStorage.setItem(STOR
 interface RuntimeOptions {
     desktopDeliver: (sentence: string, id: string, speakText?: string) => Promise<void>;
     channelDeliver?: ReminderChannelDelivery;
-    generate?: (record: ReminderRecord, signal: AbortSignal) => Promise<{ sentence: string; speakText?: string }>;
+    inbox?: ConversationInbox;
+    consumeDesktop?: (item: ConversationInboxItem, signal: AbortSignal) => Promise<string>;
     onDelivered?: (record: ReminderRecord) => void;
 }
 
@@ -78,9 +80,12 @@ export class ReminderRuntime {
   private readonly running = new Map<string, AbortController>();
   private disposed = false;
   private readonly channelDeliveries = new Map<string, ReminderChannelDelivery>();
+  private readonly channelKeys = new Map<string, string>();
 
   private readonly options: RuntimeOptions;
+  private readonly inbox: ConversationInbox;
   constructor(options: RuntimeOptions) {
+    this.inbox = options.inbox ?? new ConversationInbox();
     this.options = options;
     if (options.channelDeliver) this.channelDeliveries.set('*', options.channelDeliver);
   }
@@ -130,13 +135,18 @@ export class ReminderRuntime {
         sentence: item.submittedText ?? item.sentence, submittedAt: item.submittedAt }] : []);
   }
 
-  registerChannel(channelId: string, deliver: ReminderChannelDelivery) {
+  registerChannel(channelId: string, deliver: ReminderChannelDelivery, channelKey?: string) {
     if (!channelId.trim()) throw Error('提醒渠道标识不能为空');
+    this.channelKeys.set(channelId, channelKey ?? channelId);
     this.channelDeliveries.set(channelId, deliver);
     for (const item of this.records) {
       if (item.channel.kind === 'channel' && item.channel.channelId === channelId && !item.submittedAt && !item.retryAt && item.dueAt <= Date.now()) void this.deliver(item);
     }
-    return () => { if (this.channelDeliveries.get(channelId) === deliver) this.channelDeliveries.delete(channelId); };
+    return () => {
+      if (this.channelDeliveries.get(channelId) !== deliver) return;
+      this.channelDeliveries.delete(channelId);
+      this.channelKeys.delete(channelId);
+    };
   }
 
   apply(input: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history']) {
@@ -240,11 +250,7 @@ export class ReminderRuntime {
     try {
       let sentence = item.sentence;
       let speakText = item.speakText;
-      if (item.task && item.channel.kind === 'desktop') {
-        const generated = await this.options.generate?.(item, controller.signal);
-        if (!generated?.sentence.trim()) throw Error('未生成提醒正文');
-        ({ sentence, speakText } = generated);
-      } else if (!item.task) {
+      if (!item.task) {
         const today = calendarDate(Date.now(), item.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
         sentence = applyCountdown(sentence, today);
         if (speakText) speakText = applyCountdown(speakText, today);
@@ -252,7 +258,17 @@ export class ReminderRuntime {
       if (controller.signal.aborted) return;
       const id = this.receiptId(item);
       if (item.channel.kind === 'desktop') {
-        await this.options.desktopDeliver(sentence, id, speakText);
+        const entry: ConversationInboxItem = { kind: 'reminder', requestId: `${id}:${crypto.randomUUID()}`, reminderId: id,
+          source: 'local', channelKey: 'desktop', conversationId: 'desktop', isOwner: true, body: item.task ?? sentence };
+        sentence = await this.inbox.enqueue(entry, async () => {
+          controller.signal.throwIfAborted();
+          if (item.task) {
+            if (!this.options.consumeDesktop) throw Error('桌面对话不可用');
+            return this.options.consumeDesktop(entry, controller.signal);
+          }
+          await this.options.desktopDeliver(entry.body, id, speakText);
+          return entry.body;
+        });
         if (!controller.signal.aborted) this.complete(item, sentence);
       } else if (send) {
         const outbound = { ...item, id, sentence, speakText };
@@ -271,11 +287,17 @@ export class ReminderRuntime {
             writeStored(this.records);
           }
         } else {
-          // Persist the exact outbound text and receipt id before the sender can acknowledge inline.
-          item.submittedAt = Date.now();
-          item.submittedText = sentence;
-          writeStored(this.records);
-          const accepted = await send(outbound, controller.signal);
+          const { source, conversationId, channelId } = item.channel;
+          const accepted = await this.inbox.enqueue({ kind: 'reminder', requestId: crypto.randomUUID(), reminderId: id,
+            source, channelKey: this.channelKeys.get(channelId) ?? channelId, conversationId, body: sentence,
+            isOwner: item.channel.isOwner === true }, () => {
+            controller.signal.throwIfAborted();
+            // Persist only at handoff because the sender may acknowledge inline.
+            item.submittedAt = Date.now();
+            item.submittedText = sentence;
+            writeStored(this.records);
+            return send(outbound, controller.signal);
+          });
           retry = !accepted;
         }
       }

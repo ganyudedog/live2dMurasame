@@ -25,6 +25,7 @@ it('maps the current sticker catalog when a reminder is queued', async () => {
     stickerLabel: { '10001': { '0123456789abcdef': { url: 'https://example.com/proud.png', description: '得意' } } },
   });
   const client = new NapCatClient({
+    source: 'plugin:live2d.napcat-bridge',
     ai: { openChannel: () => { throw new Error('unused'); }, getModels: () => [], subscribe: () => () => {} },
     logger, storage, settings: DEFAULT_NAPCAT_SETTINGS, directory: EMPTY_DIRECTORY,
     onChannel: () => {}, onReminderReceipt: () => {}, onStatus: () => {},

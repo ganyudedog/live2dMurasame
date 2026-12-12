@@ -416,7 +416,7 @@ declare global {
       matches?: Array<PetMemoryTurn & { score: number; ageBand: number | null }>;
       text: string;
     } | undefined>;
-    appendConversation?: (payload: { modelPath?: string; archive?: PetMemoryArchive; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) => Promise<PetModelMemoryState | undefined>;
+    appendConversation?: (payload: { modelPath?: string; archive?: PetMemoryArchive; isOwner?: boolean; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) => Promise<PetModelMemoryState | undefined>;
     updateCore?: (payload: { modelPath?: string; content: string }) => Promise<PetModelMemoryState | undefined>;
     replaceActionCatalogChat?: (payload: { modelPath?: string; content: string }) => Promise<PetModelMemoryState | undefined>;
     consolidate?: (payload: { modelPath?: string; content: string; processedThroughCount: number; relationshipEvents?: Array<{ kind: string; experienceId?: string; summary?: string; title?: string; text?: string; quote?: string; basis?: string }> }) => Promise<PetModelMemoryState | undefined>;

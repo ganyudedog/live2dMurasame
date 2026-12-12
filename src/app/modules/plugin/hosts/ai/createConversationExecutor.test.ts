@@ -1,23 +1,28 @@
+import type { Stage2LLMConfig, Stage2LLMRequest } from '@app/modules/ai/modules/llm/domain/types';
+const { replyModel } = vi.hoisted(() => ({ replyModel: vi.fn<(config: Stage2LLMConfig, request: Stage2LLMRequest) => Promise<{ rawText: string; usedModel?: string; usage?: never }>>() }));
 import { saveLlmSelection } from '@app/shared/state-bus/llmSelectionCache';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigService } from '@app/shared/config/ConfigService';
 import type { LogService } from '@app/shared/logging/LogService';
-import { requestStage2LLM, requestStructuredLLM } from '@app/modules/ai/modules/llm/infrastructure/llmClient';
+import { requestStructuredLLM } from '@app/modules/ai/modules/llm/infrastructure/llmClient';
 import { createDefaultConversationExecutor } from './createConversationExecutor';
-import { runSkillLoop } from '@app/modules/ai/modules/llm/application/skillLoop';
-vi.mock('@app/modules/ai/modules/llm/application/skillLoop', () => ({ runSkillLoop: vi.fn() }));
+import { runCoreAgent } from '@app/modules/ai/modules/llm/application/coreAgent';
+vi.mock('@app/modules/ai/modules/llm/application/coreAgent', () => ({ runCoreAgent: vi.fn(async options => {
+  const response = await replyModel(options.config, options.reply);
+  return { ...response, usedModel: response.usedModel ?? options.config.model ?? '', handled: false, context: '' };
+}) }));
 
 vi.mock('@app/modules/ai/modules/llm/infrastructure/llmClient', () => ({
-  requestStage2LLM: vi.fn(async () => ({ rawText: '{"sentences":[{"display_text":"你好"}]}' })),
   requestStructuredLLM: vi.fn(),
 }));
 
 describe('plugin conversation persona injection', () => {
+  replyModel.mockResolvedValue({ rawText: '{"sentences":[{"display_text":"你好"}]}' });
   it('keeps remote tool results in both the reply and conversation archive', async () => {
     const appendConversation = vi.fn(); const loadRecentTurns = vi.fn();
     const open = vi.fn(async () => 'session'); const close = vi.fn(async () => {});
     vi.stubGlobal('window', { MemoryAPI: { appendConversation, loadRecentTurns }, CliAPI: { open, close, reply: vi.fn(async () => {}) } });
-    vi.mocked(runSkillLoop).mockResolvedValueOnce({ handled: true, context: 'accepted task-remote' });
+    vi.mocked(runCoreAgent).mockImplementationOnce(async options => ({ ...await replyModel(options.config, { ...options.reply!, toolContext: 'accepted task-remote' }), usedModel: 'host-model', handled: true, context: 'accepted task-remote' }));
     const config = { activeModelPath: '/model', globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'key' } } as unknown as ConfigService;
     const trace = { record: vi.fn(), end: vi.fn(), fail: vi.fn(), traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) };
     const beginTrace = vi.fn(() => trace);
@@ -26,17 +31,62 @@ describe('plugin conversation persona injection', () => {
     await execute({ source: 'plugin:another-platform', conversationId: 'private', interaction: { mode: 'queue' } },
       { text: '开发任务', sender: { id: 'user' }, memoryArchive: { platform: 'other', scope: 'private', id: 'user' } },
       { requestId: 'request-remote', channelId: 'channel', conversationId: 'private', signal: new AbortController().signal, emit: vi.fn() });
-    expect(open).toHaveBeenCalledWith({ channelKey: 'private', source: 'plugin:another-platform', conversationId: 'private', senderId: 'user' });
+    expect(open).toHaveBeenCalledWith({ channelKey: 'private', source: 'plugin:another-platform', conversationId: 'private', senderId: 'user',
+      memoryArchive: { platform: 'other', scope: 'private', id: 'user' } });
     expect(beginTrace).toHaveBeenCalledWith('plugin.conversation', expect.anything(), 'plugin.conversation');
-    expect(runSkillLoop).toHaveBeenCalledWith(expect.objectContaining({
+    expect(runCoreAgent).toHaveBeenCalledWith(expect.objectContaining({
       requestId: 'request-remote',
       parent: { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) },
     }));
-    expect(vi.mocked(runSkillLoop).mock.lastCall?.[0]).not.toHaveProperty('scenePrompt');
-    expect(loadRecentTurns).toHaveBeenCalled();
+    expect(vi.mocked(runCoreAgent).mock.lastCall?.[0].reply?.systemPrompt).toBeTruthy();
+    expect(loadRecentTurns).not.toHaveBeenCalled();
     expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({ userText: '开发任务', assistantText: '你好', toolContext: 'accepted task-remote' }));
-    expect(requestStage2LLM).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toolContext: 'accepted task-remote' }));
+    expect(replyModel).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toolContext: 'accepted task-remote' }));
     expect(close).toHaveBeenCalledWith('session');
+  });
+  it('uses core history for an owner private conversation without preloading a narrower history', async () => {
+    const appendConversation = vi.fn();
+    const loadRecentTurns = vi.fn(async () => ({ turns: [{ userText: '窄范围', assistantText: '旧回复' }] }));
+    const recallEpisodes = vi.fn(async () => ({ text: '窄范围召回' }));
+    const open = vi.fn(async () => 'session'); const close = vi.fn(async () => {});
+    vi.stubGlobal('window', { MemoryAPI: {
+      get: vi.fn(async () => ({ coreText: '长期记忆' })), appendConversation, loadRecentTurns, recallEpisodes,
+    }, CliAPI: { open, close, reply: vi.fn(async () => {}) } });
+    vi.mocked(runCoreAgent).mockImplementationOnce(async options => ({ ...await replyModel(options.config, { ...options.reply!, toolContext: '合并的核心历史查询结果' }), usedModel: 'host-model', handled: true, context: '合并的核心历史查询结果' }));
+    const config = { activeModelPath: '/character', globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'key' } } as unknown as ConfigService;
+    const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ end: vi.fn(), fail: vi.fn(), record: vi.fn(), traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) }), dispose: vi.fn() }) } } as unknown as LogService;
+    const execute = createDefaultConversationExecutor(config, log);
+    await execute({ source: 'plugin:feishu', conversationId: 'feishu', interaction: { mode: 'concurrent', maxConcurrent: 2 } }, {
+      text: '还记得吗', isOwner: true, sender: { id: 'owner-id' }, memoryArchive: { platform: 'feishu', scope: 'private', id: 'owner-room' },
+    }, { channelId: 'channel', requestId: 'owner-request', conversationId: 'owner-room', signal: new AbortController().signal, emit: vi.fn() });
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ verifiedPrivateOwner: true, senderId: 'owner-id' }));
+    expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({ isOwner: true, archive: { platform: 'feishu', scope: 'private', id: 'owner-room' } }));
+    expect(loadRecentTurns).not.toHaveBeenCalled();
+    expect(recallEpisodes).not.toHaveBeenCalled();
+    expect(runCoreAgent).toHaveBeenCalledWith(expect.objectContaining({ conversation: expect.anything(), openSession: expect.any(Function) }));
+    expect(replyModel).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      toolContext: '合并的核心历史查询结果',
+    }));
+    expect(close).toHaveBeenCalledWith('session');
+  });
+  it('keeps the plugin owner role in a group and passes a plain group archive', async () => {
+    const get = vi.fn(async () => ({ coreText: '长期记忆' }));
+    const open = vi.fn(async () => 'session');
+    vi.stubGlobal('window', { MemoryAPI: { get, appendConversation: vi.fn(async () => ({ state: {} })) }, CliAPI: { open, close: vi.fn(async () => {}), reply: vi.fn(async () => {}) } });
+    vi.mocked(runCoreAgent).mockImplementationOnce(async options => ({ ...await replyModel(options.config, { ...options.reply!, toolContext: '' }), usedModel: 'host-model', handled: false, context: '' }));
+    const config = { activeModelPath: '/character', globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'key' } } as unknown as ConfigService;
+    const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ end: vi.fn(), fail: vi.fn(), record: vi.fn(), traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) }), dispose: vi.fn() }) } } as unknown as LogService;
+    const execute = createDefaultConversationExecutor(config, log);
+    await execute({ source: 'plugin:live2d.napcat-bridge', conversationId: 'qq', interaction: { mode: 'queue' } }, {
+      text: '今年的奖给了谁', isOwner: true, sender: { id: '2655314552' },
+      memoryArchive: { platform: 'qq', scope: 'group', id: '1077396110' },
+    }, { channelId: 'channel', requestId: 'group-owner', conversationId: 'qq:group:1077396110', signal: new AbortController().signal, emit: vi.fn() });
+    expect(get).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({
+      verifiedPrivateOwner: true, senderId: '2655314552',
+      memoryArchive: { platform: 'qq', scope: 'group', id: '1077396110' },
+    }));
+    expect(runCoreAgent).toHaveBeenCalledWith(expect.objectContaining({ sessionScope: expect.objectContaining({ verifiedPrivateOwner: true }) }));
   });
   afterEach(() => vi.unstubAllGlobals());
   it('recalls the selected archive and saves only successful, non-cancelled replies', async () => {
@@ -54,22 +104,27 @@ describe('plugin conversation persona injection', () => {
     const context = { channelId: 'c', requestId: 'r', conversationId: 'g', signal: controller.signal, emit: vi.fn() };
     const options = { source: 'example', conversationId: 'g', interaction: { mode: 'queue' as const } };
     await execute(options, { text: '杭州旅游', memoryArchive: archive, sender: { id: '456' } }, context);
-    expect(loadRecentTurns).toHaveBeenCalledWith({ modelPath: '/character', archive });
-    expect(vi.mocked(requestStage2LLM).mock.lastCall![1].historyMessages).toHaveLength(2);
+    expect(loadRecentTurns).not.toHaveBeenCalled();
+    expect(vi.mocked(replyModel).mock.lastCall![1].historyMessages).toBeUndefined();
     expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({ sender: { id: '456' }, conversationId: 'g' }));
-    expect(recallEpisodes).toHaveBeenCalledWith(expect.objectContaining({ archive, modelPath: '/character' }));
-    expect(vi.mocked(requestStage2LLM).mock.lastCall![1].systemPrompt).toContain('上次讨论了杭州旅游');
+    expect(recallEpisodes).not.toHaveBeenCalled();
+    expect(vi.mocked(replyModel).mock.lastCall![1].systemPrompt).not.toContain('上次讨论了杭州旅游');
     expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({ archive, userText: '杭州旅游', assistantText: '你好' }));
     controller.abort();
     await execute(options, { text: '取消的请求', images: ['data:image/png;base64,AQID'], memoryArchive: archive }, context);
     expect(appendConversation).toHaveBeenCalledTimes(1);
-    vi.mocked(requestStage2LLM).mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(replyModel).mockRejectedValueOnce(new Error('offline'));
     await execute(options, { text: '失败的请求', images: ['data:image/png;base64,AQID'], memoryArchive: archive }, { ...context, signal: new AbortController().signal });
     expect(appendConversation).toHaveBeenCalledTimes(1);
   });
   it.each([true, false])('uses the ordinary personal-memory flow only when requested (archive=%s)', async (withArchive) => {
     vi.mocked(requestStructuredLLM).mockClear();
-    vi.mocked(requestStructuredLLM).mockResolvedValue({ rawText: JSON.stringify({ coreText: '# 核心记忆\n共同经历', processedThroughCount: 2 }), usedModel: 'memory' });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(requestStructuredLLM).mockImplementationOnce(async () => {
+      await blocked;
+      return { rawText: JSON.stringify({ coreText: '# 核心记忆\n共同经历', processedThroughCount: 2 }), usedModel: 'memory' };
+    });
     const personalState = { coreText: '# 核心记忆', state: { conversationCount: 2, lastConsolidatedCount: 0 }, pendingThroughCount: 2, pendingEpisodeText: '自己的经历'.repeat(500) };
     const appendConversation = vi.fn(async (payload: { archive?: unknown }) => payload.archive ? { state: {} } : personalState);
     const get = vi.fn();
@@ -90,9 +145,16 @@ describe('plugin conversation persona injection', () => {
     expect(appendConversation).toHaveBeenLastCalledWith({ modelPath: '/character', userText: '本人原文', assistantText: '你好', at: expect.any(Number), receivedAt: expect.any(Number), completedAt: expect.any(Number), origin: request.memoryArchive, requestId: 'r', toolContext: '', sender: undefined, conversationId: JSON.stringify(['example', 'room']) });
     expect(get).not.toHaveBeenCalled();
     expect(requestStructuredLLM).toHaveBeenCalledWith(expect.objectContaining({ model: 'memory' }), expect.objectContaining({ cachePurpose: 'memory' }));
+    expect(context.emit).toHaveBeenCalledWith(expect.objectContaining({ status: 'done' }));
+    expect(consolidate).not.toHaveBeenCalled();
+    const next = { ...context, requestId: 'next', emit: vi.fn() };
+    await execute(options, { text: '下一轮' }, next);
+    expect(next.emit).toHaveBeenCalledWith(expect.objectContaining({ status: 'done' }));
+    release();
+    await vi.waitFor(() => expect(consolidate).toHaveBeenCalledOnce());
     expect(consolidate).toHaveBeenCalledWith(expect.objectContaining({ modelPath: '/character', processedThroughCount: 2 }));
     appendConversation.mockClear();
-    vi.mocked(requestStage2LLM).mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(replyModel).mockRejectedValueOnce(new Error('offline'));
     await execute(options, { ...request, personalMemory: { userText: '本人原文' } }, context);
     expect(appendConversation).not.toHaveBeenCalled();
     await execute(options, { ...request, personalMemory: { userText: '本人原文' } }, { ...context, signal: AbortSignal.abort() });
@@ -111,7 +173,7 @@ describe('plugin conversation persona injection', () => {
     const options = { source: 'example', conversationId: 'group', interaction: { mode: 'queue' as const }, systemPrompt: '群聊场景' };
     const context = { channelId: 'channel', requestId: 'request', conversationId: 'group', signal: new AbortController().signal, emit: vi.fn() };
     await execute(options, { text: '你好' }, context);
-    const first = vi.mocked(requestStage2LLM).mock.lastCall![1];
+    const first = vi.mocked(replyModel).mock.lastCall![1];
     expect(first.systemPrompt).toContain('[名字]\n丛雨');
     expect(first.systemPrompt).toContain('[性格与口吻]\n温柔\n简洁');
     expect(first.systemPrompt).toContain('[示例对话]\n示例一句');
@@ -127,7 +189,7 @@ describe('plugin conversation persona injection', () => {
 
     config.modelConfig.persona.voice = '活泼';
     await execute(options, { text: '你好', systemPrompt: '[当前关系]\n阶段：信赖。\n[对当前发言人的称呼]\n小王' }, context);
-    const next = vi.mocked(requestStage2LLM).mock.lastCall![1];
+    const next = vi.mocked(replyModel).mock.lastCall![1];
     expect(next.systemPrompt).toContain('[性格与口吻]\n活泼');
     expect(next.systemPrompt).not.toContain('温柔');
     expect(next.systemPrompt).toContain('阶段：信赖');
@@ -154,8 +216,8 @@ describe('plugin conversation persona injection', () => {
       systemPrompt: '[当前关系]\n阶段：信赖。',
     }, context);
     expect(get).not.toHaveBeenCalled();
-    expect(loadRecentTurns).toHaveBeenCalledWith({ modelPath: '/character', archive });
-    const prompt = vi.mocked(requestStage2LLM).mock.lastCall![1].systemPrompt as string;
+    expect(loadRecentTurns).not.toHaveBeenCalled();
+    const prompt = vi.mocked(replyModel).mock.lastCall![1].systemPrompt as string;
     expect(prompt).toContain('阶段：信赖');
     expect(prompt).not.toContain('阶段：亲近');
     expect(prompt).not.toContain('对用户的称呼');
@@ -164,7 +226,7 @@ describe('plugin conversation persona injection', () => {
     await execute(options, {
       text: '私聊', sender: { id: '10001' }, memoryArchive: privateArchive, systemPrompt: '[当前关系]\n阶段：认识。',
     }, context);
-    expect(loadRecentTurns).toHaveBeenLastCalledWith({ modelPath: '/character', archive: privateArchive });
+    expect(loadRecentTurns).not.toHaveBeenCalled();
     expect(appendConversation).toHaveBeenLastCalledWith(expect.objectContaining({ archive: privateArchive, userText: '私聊' }));
     expect(get).not.toHaveBeenCalled();
   });
@@ -177,7 +239,7 @@ describe('plugin conversation persona injection', () => {
     const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ end: vi.fn(), fail, record: vi.fn() }), dispose: vi.fn() }) } };
     const execute = createDefaultConversationExecutor(config as unknown as ConfigService, log as unknown as LogService);
     let finish: () => void = () => {};
-    vi.mocked(requestStage2LLM).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(replyModel).mockImplementationOnce(() => new Promise((resolve) => {
       finish = () => resolve({ rawText: '{"sentences":[{"display_text":"迟到"}]}', usedModel: 'test' });
     }));
     const emit = vi.fn();
@@ -194,7 +256,7 @@ describe('plugin conversation persona injection', () => {
     expect(emit).toHaveBeenCalledWith(expect.objectContaining({ status: 'error', text: '', error: 'model_switched' }));
 
     const secret = 'sk-supersecretkey';
-    vi.mocked(requestStage2LLM).mockRejectedValueOnce(new Error(`provider ${secret} https://api.example.com/v1`));
+    vi.mocked(replyModel).mockRejectedValueOnce(new Error(`provider ${secret} https://api.example.com/v1`));
     const leaked = vi.fn();
     await execute(
       { source: 'astrbot', conversationId: 'g', interaction: { mode: 'queue' as const } },
@@ -220,26 +282,26 @@ describe('plugin conversation persona injection', () => {
     const options = { source: 'astrbot', conversationId: 'g', interaction: { mode: 'queue' as const } };
     const emit = vi.fn();
     let finish: () => void = () => {};
-    vi.mocked(requestStage2LLM).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(replyModel).mockImplementationOnce(() => new Promise((resolve) => {
       finish = () => resolve({ rawText: '{"sentences":[{"display_text":"迟到"}]}', usedModel: 'test' });
     }));
     const pending = execute(options, { text: '迟到', memoryArchive: archive }, {
       channelId: 'c', requestId: 'r', conversationId: 'g', signal: new AbortController().signal, emit,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(loadRecentTurns).toHaveBeenCalledWith({ modelPath: '/character-a', archive });
-    expect(recallEpisodes).toHaveBeenCalledWith(expect.objectContaining({ modelPath: '/character-a', archive }));
+    expect(loadRecentTurns).not.toHaveBeenCalled();
+    expect(recallEpisodes).not.toHaveBeenCalled();
     config.activeModelPath = '/character-b';
     finish();
     await pending;
     expect(appendConversation).not.toHaveBeenCalled();
     expect(emit).toHaveBeenCalledWith(expect.objectContaining({ status: 'error', text: '', error: 'model_switched' }));
 
-    vi.mocked(requestStage2LLM).mockResolvedValueOnce({ rawText: '{"sentences":[{"display_text":"新的"}]}', usedModel: 'test' });
+    vi.mocked(replyModel).mockResolvedValueOnce({ rawText: '{"sentences":[{"display_text":"新的"}]}', usedModel: 'test' });
     await execute(options, { text: '现在', memoryArchive: archive }, {
       channelId: 'c', requestId: 'r2', conversationId: 'g', signal: new AbortController().signal, emit: vi.fn(),
     });
-    expect(loadRecentTurns).toHaveBeenLastCalledWith({ modelPath: '/character-b', archive });
+    expect(loadRecentTurns).not.toHaveBeenCalled();
     expect(appendConversation).toHaveBeenCalledTimes(1);
     expect(appendConversation).toHaveBeenCalledWith(expect.objectContaining({
       modelPath: '/character-b', archive, userText: '现在', assistantText: '新的',
@@ -256,7 +318,7 @@ describe('plugin conversation persona injection', () => {
       { text: '你好' },
       { channelId: 'c', requestId: 'r', conversationId: 'g', signal: new AbortController().signal, emit: vi.fn() },
     );
-    const prompt = vi.mocked(requestStage2LLM).mock.lastCall?.[1].systemPrompt as string;
+    const prompt = vi.mocked(replyModel).mock.lastCall?.[1].systemPrompt as string;
     expect(prompt).not.toContain('阶段：亲近');
     expect(prompt).not.toContain('对用户的称呼');
     expect(prompt).not.toContain('主人');
@@ -272,7 +334,7 @@ describe('plugin conversation persona injection', () => {
     const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ end: vi.fn(), fail, record }), dispose: vi.fn() }) } };
     const execute = createDefaultConversationExecutor(config as unknown as ConfigService, log as unknown as LogService);
     const emit = vi.fn();
-    vi.mocked(requestStage2LLM).mockResolvedValueOnce({ rawText: `{${secret} "token":"${secret}"}`, usedModel: 'test' });
+    vi.mocked(replyModel).mockResolvedValueOnce({ rawText: `{${secret} "token":"${secret}"}`, usedModel: 'test' });
     await execute(
       { source: 'astrbot', conversationId: 'g', interaction: { mode: 'queue' as const } },
       { text: '坏回复' },
@@ -292,7 +354,6 @@ describe('plugin conversation persona injection', () => {
       MemoryAPI: { appendConversation, loadRecentTurns: vi.fn(async () => ({ turns: [] })), recallEpisodes: vi.fn(async () => ({ text: '' })) },
       CliAPI: { open, close, invoke: vi.fn(), claim: vi.fn(), finish: vi.fn(), reply: vi.fn(async () => {}), compact: vi.fn() },
     });
-    vi.mocked(runSkillLoop).mockResolvedValueOnce({ handled: false, context: '' });
     const config = {
       activeModelPath: '/character',
       globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'test' },
@@ -305,7 +366,7 @@ describe('plugin conversation persona injection', () => {
       '[当前消息点名的其他人]\nid=2904725137 名字=冰霓 称呼=阿霓',
       '[引用的先前发言]\n发送者：{"id":"10086"}\n内容：原话',
     ].join('\n\n');
-    vi.mocked(requestStage2LLM).mockClear();
+    vi.mocked(replyModel).mockClear();
     await execute(
       { source: 'astrbot', conversationId: 'qq:group:30003', interaction: { mode: 'queue' as const } },
       {
@@ -316,8 +377,8 @@ describe('plugin conversation persona injection', () => {
       },
       { channelId: 'c', requestId: 'who', conversationId: 'qq:group:30003', signal: new AbortController().signal, emit: vi.fn() },
     );
-    const prompt = vi.mocked(requestStage2LLM).mock.lastCall![1].systemPrompt as string;
-    const userText = vi.mocked(requestStage2LLM).mock.lastCall![1].userText as string;
+    const prompt = vi.mocked(replyModel).mock.lastCall![1].systemPrompt as string;
+    const userText = vi.mocked(replyModel).mock.lastCall![1].userText as string;
     expect(prompt).toContain('[名字]\n丛雨');
     expect(prompt).toContain('阶段：认识');
     expect(prompt).toContain('南柯一梦');
@@ -329,10 +390,11 @@ describe('plugin conversation persona injection', () => {
     expect(userText).toContain('id=2904725137');
     expect(userText).toContain('称呼=阿霓');
     expect(userText).toContain('原话');
-    expect(open).toHaveBeenCalledWith({ channelKey: 'qq:group:30003', source: 'astrbot', conversationId: 'qq:group:30003', senderId: '2655314552' });
+    expect(open).toHaveBeenCalledWith({ channelKey: 'qq:group:30003', source: 'astrbot', conversationId: 'qq:group:30003', senderId: '2655314552',
+      memoryArchive: { platform: 'qq', scope: 'group', id: '30003' } });
     expect(open).not.toHaveBeenCalledWith(expect.objectContaining({ senderId: '2904725137' }));
     expect(open).not.toHaveBeenCalledWith(expect.objectContaining({ senderId: '10086' }));
-    const toolText = vi.mocked(runSkillLoop).mock.lastCall![0].text;
+    const toolText = vi.mocked(runCoreAgent).mock.lastCall![0].text;
     expect(toolText).toBe(composed);
     expect(toolText).toContain('2904725137');
     expect(toolText).not.toContain('3983762587');
@@ -346,7 +408,6 @@ describe('plugin conversation persona injection', () => {
   it('passes the scene already given to the reply model into the tool coordinator', async () => {
     const scene = '[可选 QQ 收藏表情]\n[{"description":"得意"}]';
     vi.stubGlobal('window', { MemoryAPI: { appendConversation: vi.fn(), loadRecentTurns: vi.fn() }, CliAPI: { open: vi.fn(async () => 'session'), close: vi.fn(async () => {}), reply: vi.fn(async () => {}) } });
-    vi.mocked(runSkillLoop).mockResolvedValueOnce({ handled: false, context: '' });
     const config = { activeModelPath: '/model', globalModelConfig: { llmModels: [{ id: 'host-model', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'key' } } as unknown as ConfigService;
     const log = { contextRegistry: { register: () => ({ beginTrace: () => ({ record: vi.fn(), end: vi.fn(), fail: vi.fn(), traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) }), dispose: vi.fn() }) } } as unknown as LogService;
     await createDefaultConversationExecutor(config, log)(
@@ -354,7 +415,7 @@ describe('plugin conversation persona injection', () => {
       { text: '每天早上九点半喊我起床', sender: { id: '2655314552' }, systemPrompt: scene },
       { requestId: 'scene-request', channelId: 'channel', conversationId: 'qq:user:2655314552', signal: new AbortController().signal, emit: vi.fn() },
     );
-    expect(runSkillLoop).toHaveBeenCalledWith(expect.objectContaining({ scenePrompt: scene }));
+    expect(runCoreAgent).toHaveBeenCalledWith(expect.objectContaining({ reply: expect.objectContaining({ systemPrompt: expect.stringContaining(scene) }) }));
   });
 });
 
@@ -370,10 +431,10 @@ it('an existing channel follows host selection and supports an unauthenticated e
   const context = { channelId: 'channel', requestId: 'first-request', conversationId: 'room', signal: new AbortController().signal, emit: vi.fn() };
   saveLlmSelection(models, 'chat', { model: 'second', effort: 'high' });
   await execute(options, { text: '单次覆盖', reasoningEffort: 'low' }, { ...context, requestId: 'override' });
-  expect(requestStage2LLM).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'second' }), expect.objectContaining({ reasoningEffort: 'low' }));
+  expect(replyModel).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'second' }), expect.objectContaining({ reasoningEffort: 'low' }));
   await execute(options, { text: '你好' }, context);
-  expect(requestStage2LLM).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'second' }), expect.objectContaining({ reasoningEffort: 'high' }));
+  expect(replyModel).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'second' }), expect.objectContaining({ reasoningEffort: 'high' }));
   config.globalModelConfig = { apiKey: '', baseURL: 'new-url', llmModels: [{ id: 'new-first', efforts: ['none'], effortsSource: 'probe', probedAt: 2 }] };
   await execute(options, { text: '换接口后的下一轮', reasoningEffort: 'low' }, { ...context, requestId: 'second-request' });
-  expect(requestStage2LLM).toHaveBeenLastCalledWith({ apiKey: '', baseURL: 'new-url', model: 'new-first' }, expect.objectContaining({ reasoningEffort: 'none' }));
+  expect(replyModel).toHaveBeenLastCalledWith({ apiKey: '', baseURL: 'new-url', model: 'new-first', reasoningEffort: 'none' }, expect.objectContaining({ reasoningEffort: 'none' }));
 });

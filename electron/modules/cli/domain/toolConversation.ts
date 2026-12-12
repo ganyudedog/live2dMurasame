@@ -17,6 +17,7 @@ export interface ToolTurn {
   assistantText?: string;
 }
 export interface ToolConversation {
+  migratedSources?: string[];
   revision: number;
   summary: string;
   /** Exact identifiers are retained separately from lossy model summaries. */

@@ -38,7 +38,7 @@ it('reuses old workflow and invocation reservations after the source rename', as
   const store = new CallStore(path.join(root, 'calls.json'));
   const source = 'plugin:live2d.feishu';
   const oldOwner = JSON.stringify(['feishu', 'room', 'sender']);
-  const context = { source, conversationId: 'room', senderId: 'sender', local: false, owner: JSON.stringify([source, 'room', 'sender']) };
+  const context = { source, verifiedPrivateOwner: true, conversationId: 'room', senderId: 'sender', local: false, owner: JSON.stringify([source, 'room', 'sender']) };
   const command = 'jobs.run'; const args = { text: 'work' };
   store.data.calls[hash([oldOwner, 'feishu', 'room', 'sender', 'call'])] = { hash: hash([command, args]), state: 'done', issuedAt: Date.now(), result: { taskId: 'existing' } };
   store.data.calls['workflow:' + hash(['feishu', 'room', 'sender', 'turn'])] = { hash: createHash('sha256').update('work').digest('hex'), state: 'reserved', issuedAt: Date.now() };

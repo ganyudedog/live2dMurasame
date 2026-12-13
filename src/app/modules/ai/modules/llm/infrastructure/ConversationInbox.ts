@@ -3,6 +3,7 @@ import { openCommandSession, commandRequest } from '@app/shared/electron/command
 import type { FileResult, TurnFile } from '../../../../../../../shared/ai/turnFiles';
 
 export interface ConversationInboxItem {
+  readonly replyToRequestId?: string;
   readonly files?: readonly TurnFile[];
   readonly fileResults?: readonly FileResult[];
   readonly kind: 'user' | 'task' | 'reminder';

@@ -8,6 +8,7 @@ import { useThemeMode } from './theme';
 import HomePage from './pages/HomePage';
 import InteractionPage from './pages/InteractionPage';
 import AiSettingsPage from './pages/AiSettingsPage';
+import WorkflowPage from './pages/WorkflowPage';
 import ModelSelectPage from './pages/ModelSelectPage';
 import ModelParamsPage from './pages/ModelParamsPage';
 import MotionSettingsPage from './pages/MotionSettingsPage';
@@ -32,6 +33,7 @@ const ControlPanel: React.FC = observer(() => {
   const { theme, toggle } = useThemeMode();
   const activeTab = service.config.hydrated && service.modelPaths.length === 0
     && service.activeTab !== 'plugins'
+    && service.activeTab !== 'ai-workflows'
     && !service.activeTab.startsWith('plugin:')
     ? 'model-manage'
     : service.activeTab;
@@ -131,6 +133,8 @@ const ControlPanel: React.FC = observer(() => {
       {activeTab === 'model-interaction' && (
         <InteractionPage manager={service.interaction} />
       )}
+
+      {activeTab === 'ai-workflows' && <WorkflowPage config={service.aiSettings} />}
 
       {activeTab === 'ai-settings' && (
         <AiSettingsPage

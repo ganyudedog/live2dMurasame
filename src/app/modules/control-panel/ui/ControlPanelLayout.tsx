@@ -1,7 +1,7 @@
 import React, { useState, type ComponentType } from 'react';
 import {
   Bot, Boxes, ChevronDown, ChevronRight, House, MousePointerClick, Moon, PersonStanding, Puzzle,
-  SlidersHorizontal, Sun, UserRound,
+  SlidersHorizontal, Sun, UserRound, Workflow,
 } from 'lucide-react';
 import type { ControlPanelTabKey, ThemeMode } from '../domain/types';
 import { cn } from './components/common/basic/cn';
@@ -59,6 +59,7 @@ const MENU_STRUCTURE: MenuGroup[] = [
     items: [
       { key: 'ai-settings', label: 'AI 设置', icon: <Bot /> },
       { key: 'ai-persona', label: '角色人设', icon: <UserRound /> },
+      { key: 'ai-workflows', label: '添加工作流', icon: <Workflow /> },
     ],
   },
 ];

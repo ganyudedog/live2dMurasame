@@ -1,7 +1,7 @@
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, Message, Model } from '@earendil-works/pi-ai';
 import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
-import type { CommandDefinition, CommandSession, CommandScope } from '../../../../../../../shared/cli/contracts';
+import type { CommandDefinition, CommandSession, CommandScope, WorkflowIndexEntry, WorkflowTools } from '../../../../../../../shared/cli/contracts';
 import type { SpanRecord } from '../../../../../../../shared/logging/spanContext.js';
 import type { Stage2LLMConfig } from '../domain/types';
 import { withoutFileNames } from '../domain/fileContent';
@@ -34,12 +34,14 @@ export interface PiTurn {
   config: Stage2LLMConfig;
   persona: string;
   fileTexts?: string[];
+  kind?: 'user' | 'reminder' | 'task';
+  presenceLine?: string;
+  replyToRequestId?: string;
   filePaths?: Set<string>;
   formatReply?: (messages: string[]) => string;
   signal?: AbortSignal;
   channelReady?: Promise<void>;
   sessionScope?: CommandScope;
-  allowedSkillCommands?: readonly string[];
   openSession: (scope?: CommandScope) => Promise<CommandSession | null | undefined>;
   /** A parent-authored follow-up goes directly to the channel's accepted-body path. */
   deliver: (id: string, text: string, origin: Origin) => Promise<void>;
@@ -47,7 +49,7 @@ export interface PiTurn {
 }
 
 interface RunResult { text: string; context: string }
-export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope' | 'allowedSkillCommands'>;
+export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope'>;
 interface ChildRecord { id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
 interface SavedConversation {
   submitted: Record<string, { status: 'submitted' | 'done'; result?: RunResult; body: string }>;
@@ -85,22 +87,30 @@ function findDispatchResult(messages: AgentMessage[], settlement: Settlement): T
   });
   if (matches.length !== 1) return undefined;
   const result = matches[0];
-  const calls = messages.flatMap(message => message.role === 'assistant'
-    ? message.content.filter(part => part.type === 'toolCall' && part.id === result.toolCallId && part.name === 'delegate_skill') : []);
-  return calls.length === 1 ? result : undefined;
+  const source = dispatchSource(messages, result);
+  return source ? result : undefined;
+}
+
+// Providers may reuse a tool call id in different assistant turns.
+function dispatchSource(messages: AgentMessage[], result: ToolResult) {
+  const index = messages.indexOf(result);
+  const source = messages.slice(0, index).reverse().find(message => message.role === 'assistant');
+  if (source?.role !== 'assistant') return undefined;
+  const calls = source.content.filter(part => part.type === 'toolCall' && part.id === result.toolCallId && part.name === 'delegate_skill');
+  return calls.length === 1 ? source : undefined;
 }
 
 /** Project terminal updates into the original dispatch result without changing the stored transcript. */
 export const convertPiMessages = (messages: AgentMessage[]): Message[] => {
-  const updates = new Map<string, Map<string, Settlement>>();
+  const updates = new Map<ToolResult, Map<string, Settlement>>();
   const linked = new Set<Settlement>();
   for (const message of messages) {
     if (message.role !== 'settlement') continue;
     const target = findDispatchResult(messages, message);
     if (!target) continue;
-    const settlements = updates.get(target.toolCallId) ?? new Map<string, Settlement>();
+    const settlements = updates.get(target) ?? new Map<string, Settlement>();
     settlements.set(message.id, message);
-    updates.set(target.toolCallId, settlements);
+    updates.set(target, settlements);
     linked.add(message);
   }
   return messages.flatMap((message): Message[] => {
@@ -113,7 +123,7 @@ export const convertPiMessages = (messages: AgentMessage[]): Message[] => {
       }) }];
     }
     if (message.role === 'toolResult') {
-      const settlements = [...(updates.get(message.toolCallId)?.values() ?? [])];
+      const settlements = [...(updates.get(message)?.values() ?? [])];
       const latest = settlements.filter(item => item.taskId).at(-1) ?? settlements.at(-1);
       if (latest) {
         const receipt = dispatchReceipt(message)!;
@@ -196,7 +206,7 @@ export class PiConversation {
 
   private async runOnce(turn: PiTurn): Promise<RunResult> {
     if (this.disposed) throw new Error('父 agent 已关闭');
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([turn.text, turn.settlement, turn.images, turn.sender])));
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([turn.text, turn.settlement, turn.images, turn.sender, turn.replyToRequestId])));
     const body = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
     const settledChild = turn.settlement?.childId ? this.saved.children.find(row => row.id === turn.settlement!.childId) : undefined;
     if (!turn.settlement?.taskId && settledChild?.consumedBy && settledChild.consumedBy !== turn.requestId) return { text: '', context: '' };
@@ -229,12 +239,17 @@ export class PiConversation {
       await new Promise(resolve => setTimeout(resolve, 250));
       session = await turn.openSession(turn.sessionScope);
     }
+    const member = turn.sessionScope && turn.sessionScope.source !== 'local' && !turn.sessionScope.verifiedPrivateOwner;
+    const workflows: WorkflowIndexEntry[] | undefined = member ? [] : undefined;
+    let claimed = false;
     let catalog: CommandDefinition[];
     let recent: AgentMessage[] = [];
+    let decisions: { id: string; status: string }[] | undefined;
     try {
       catalog = await session.invoke({ command: 'commands.list', args: {}, invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as CommandDefinition[];
       if (session.claim && !turn.settlement) {
-        const claim = await session.claim(turn.requestId, turn.text);
+        const claim = await session.claim(turn.requestId, turn.text, turn.kind, turn.replyToRequestId);
+        claimed = !claim.cached;
         if (claim.cached) {
           const result = claim.cached as RunResult;
           if (typeof result.text !== 'string' || typeof result.context !== 'string') throw new Error('旧请求已执行，无法重新生成');
@@ -242,9 +257,15 @@ export class PiConversation {
           return result;
         }
       }
+      if (workflows && catalog.some(item => item.name === 'workflow.list')) {
+        const index = await session.invoke({ command: 'workflow.list', args: {}, requestId: turn.requestId,
+          invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as WorkflowIndexEntry[];
+        workflows.push(...index.map(({ name, description }) => ({ name, description })));
+      }
       if (catalog.some(item => item.name === 'memory.history' && item.audience === 'core')) {
         const history = await session.invoke({ command: 'memory.history', args: {}, requestId: turn.requestId,
-          invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as { turns?: PetMemoryTurn[] };
+          invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as { turns?: PetMemoryTurn[]; decisions?: typeof decisions };
+        decisions = history?.decisions;
         const { historyMessages } = buildRecentConversation(history?.turns ?? []);
         const model = piModel(turn.config);
         recent = historyMessages.map(({ role, content }): AgentMessage => role === 'user'
@@ -269,12 +290,15 @@ export class PiConversation {
     this.agent.state.model = piModel(turn.config);
     if (!resumeSettlement) {
       this.agent.state.messages = [
-        { role: 'system', content: turn.persona, timestamp: Date.now() },
+        { role: 'system', content: workflows?.length ? turn.persona + '\n当前会话可用工作流：' + JSON.stringify(workflows) : turn.persona, timestamp: Date.now() },
         ...recent,
         ...(turn.settlement ? this.dispatchContext(turn.settlement) : []),
       ];
     }
-    this.agent.state.tools = this.parentTools(catalog, turn);
+    if (!decisions?.some(item => item.status === 'pending') || turn.settlement) {
+      catalog = catalog.filter(item => item.name !== 'decision.resolve');
+    }
+    this.agent.state.tools = this.parentTools(catalog, turn, workflows);
     this.saved.submitted[turn.requestId] = { status: 'submitted', body };
     const abort = () => this.agent.abort();
     turn.signal?.addEventListener('abort', abort, { once: true });
@@ -284,7 +308,7 @@ export class PiConversation {
       } else if (turn.settlement) {
         await this.agent.prompt(turn.settlement);
       } else {
-        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, conversationId: turn.sessionScope?.conversationId ?? this.key, sender: turn.sender, trace: turn.trace })}\n\n${turn.text}` }, ...(turn.images ?? []).map(url => ({
+        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, conversationId: turn.sessionScope?.conversationId ?? this.key, sender: turn.sender, trace: turn.trace, decisions, ...(turn.replyToRequestId && !decisions?.length ? { decisionNote: '引用未匹配到操作。若用户要批准或拒绝，请其引用有效询问或重新发起。' } : {}) })}\n\n${[turn.presenceLine, turn.text].filter(Boolean).join('\n')}` }, ...(turn.images ?? []).map(url => ({
           type: 'image' as const, mimeType: url.slice(5, url.indexOf(';')), data: url.slice(url.indexOf(',') + 1),
         }))];
         await this.agent.prompt({ role: 'user', content, timestamp: Date.now(),
@@ -297,6 +321,7 @@ export class PiConversation {
     const result = { text, context: withoutFileNames(resultContext(this.toolContext), paths) };
     if (!result.text) throw new Error('父 agent 本轮没有正文');
     this.saved.submitted[turn.requestId] = { status: 'done', result, body };
+    if (!claimed) return result;
     const journal = await turn.openSession(turn.sessionScope).catch(() => null);
     try { await journal?.finish?.(turn.requestId, result); }
     catch { /* Retain the completed result for retries in this session. */ }
@@ -304,19 +329,57 @@ export class PiConversation {
     return result;
   }
 
-  private parentTools(catalog: CommandDefinition[], origin: PiTurn): AgentTool[] {
+  private parentTools(catalog: CommandDefinition[], origin: PiTurn, workflows?: WorkflowIndexEntry[]): AgentTool[] {
     const tools = catalog.filter(item => (item.audience === 'core' || item.audience === 'all') && item.skill !== 'management')
       .map(item => this.commandTool(item, origin, origin.requestId));
-    const skills = selectSkillCommands(catalog, origin.allowedSkillCommands);
-    if (skills.length || origin.extraChildTools?.length) tools.push({
-      name: 'delegate_skill', label: 'delegate_skill', description: delegationDescription,
-      parameters: { type: 'object', properties: { task: { type: 'string', minLength: 1, description: '只写要得到的结果，沿用用户的说法。' }, taskId: { type: 'string', description: '续接任务时使用任务查询返回的精确 id' } }, required: ['task'], additionalProperties: false },
+    const ownerSkills = workflows ? [] : selectSkillCommands(catalog);
+    const extra = workflows ? [] : origin.extraChildTools ?? [];
+    if (!ownerSkills.length && !extra.length && !workflows?.length) return tools;
+    const names = workflows?.map(item => item.name);
+    const efforts = origin.config.supportedEfforts ?? [];
+    const required = ['task'];
+    if (names) required.push('workflow');
+    if (efforts.length) required.push('reasoningEffort');
+    tools.push({
+      name: 'delegate_skill', label: 'delegate_skill',
+      description: names ? '仅当请求匹配时，在 workflow 中指定一个工作流。' + delegationDescription : delegationDescription,
+      parameters: {
+        type: 'object', additionalProperties: false, required,
+        properties: {
+          task: { type: 'string', minLength: 1, description: '只写要得到的结果，沿用用户的说法。' },
+          taskId: { type: 'string', description: '续接任务时使用任务查询返回的精确 id' },
+          ...(efforts.length ? { reasoningEffort: { type: 'string', enum: efforts,
+            description: '为这张派工单独立选择子 agent 的思考深度。简单任务选较低档，复杂分析、多步推理或审查选较高档。' } } : {}),
+          ...(names ? { workflow: { type: 'string', enum: names } } : {}),
+        },
+      },
       execute: async (toolCallId, args) => {
-        const { task, taskId } = args as { task: string; taskId?: string };
+        const { task, taskId, workflow, reasoningEffort } = args as {
+          task: string; taskId?: string; workflow?: string; reasoningEffort?: PetReasoningEffort;
+        };
+        if (efforts.length && (!reasoningEffort || !efforts.includes(reasoningEffort))) {
+          throw Error('请为子任务选择当前模型支持的思考深度');
+        }
+        let skills = ownerSkills;
+        const instructions: string[] = [];
+        if (names) {
+          if (!workflow || !names.includes(workflow)) throw Error('请指定当前会话的工作流');
+          const session = await origin.openSession(origin.sessionScope);
+          if (!session) throw Error('工作流会话未就绪');
+          try {
+            const selected = await session.invoke({ command: 'commands.list', workflow, args: {},
+              invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as WorkflowTools;
+            skills = selectSkillCommands(selected.commands);
+            if (!skills.length) throw Error('工作流没有可用命令');
+            instructions.push(selected.body, '以下命令参数必须使用指定值：' + JSON.stringify(selected.constraints));
+          } finally { await session.close(); }
+        }
         const id = crypto.randomUUID();
-        const child = createSkillAgent(origin.config,
-          [...skills.map(item => this.commandTool(item, origin, id, taskId)), ...(origin.extraChildTools ?? [])],
-          this.configuredStream(origin), [...new Set(skills.map(item => skillText(item.skill, skills))), taskId ? `续接任务 id 为 ${taskId}。` : '']);
+        const config = { ...origin.config, reasoningEffort: efforts.length ? reasoningEffort : undefined };
+        const child = createSkillAgent(config,
+          [...skills.map(item => this.commandTool(item, origin, id, taskId, workflow)), ...extra],
+          this.configuredStream({ ...origin, config }), [...new Set(skills.map(item => skillText(item.skill, skills))), ...instructions,
+            taskId ? `续接任务 id 为 ${taskId}。` : '']);
         this.observeTools(child, () => origin);
         let childTurn: { at: number; id: string } | undefined;
         child.subscribe(async event => {
@@ -326,8 +389,8 @@ export class PiConversation {
             { childId: id, responseLength: String(textOf(event.message).length) });
         });
         this.children.set(id, child);
-        const { requestId, sender, trace, sessionScope, allowedSkillCommands } = origin;
-        const row: ChildRecord = { id, toolCallId, status: 'running', origin: { requestId, sender, trace, sessionScope, allowedSkillCommands } };
+        const { requestId, sender, trace, sessionScope } = origin;
+        const row: ChildRecord = { id, toolCallId, status: 'running', origin: { requestId, sender, trace, sessionScope } };
         this.saved.children.push(row);
         const sections = origin.fileTexts?.map(text => `【文件内容】\n${text}`) ?? [];
         const ticket = withoutFileNames([task, ...sections].join('\n\n'), origin.filePaths ?? []);
@@ -338,7 +401,7 @@ export class PiConversation {
     return tools;
   }
 
-  private commandTool(definition: CommandDefinition, origin: PiTurn, requestId: string, taskId?: string): AgentTool {
+  private commandTool(definition: CommandDefinition, origin: PiTurn, requestId: string, taskId?: string, workflow?: string): AgentTool {
     return { name: commandToolName(definition.name),
       label: definition.name, description: definition.description, parameters: modelParameters(definition), executionMode: definition.executionMode,
       execute: async (toolCallId, args) => {
@@ -350,7 +413,7 @@ export class PiConversation {
           const imageArgument = turnImageArgument(definition);
           if (imageArgument && origin.images?.length) input[imageArgument] = origin.images;
           if (taskId && definition.taskIdArgument) input[definition.taskIdArgument] = taskId;
-          const result = await session.invoke({ command: definition.name, args: input,
+          const result = await session.invoke({ command: definition.name, args: input, workflow,
             requestId, originRequestId: origin.requestId, invocationId: `${requestId}:${toolCallId}`, issuedAt: Date.now(),
             ...(origin.trace ? { traceId: origin.trace.traceId, spanId: origin.trace.spanId, boundary: 'cli.invoke' } : {}) });
           if (definition.name === 'pi.read' && requestId === origin.requestId) {
@@ -364,7 +427,11 @@ export class PiConversation {
             const id = task.taskId ?? task.id;
             if (typeof id === 'string') child.taskIds = [...new Set([...(child.taskIds ?? []), id])];
           }
-          if (this.current?.requestId === origin.requestId) this.toolContext.push({ command: definition.name, omitFromEpisode: definition.omitFromEpisode, result: observation(result) });
+          if (this.current?.requestId === origin.requestId) {
+            // The archive owns the current decision state. A copied pending receipt would become stale.
+            const proposal = result && typeof result === 'object' && 'decision' in result && 'status' in result && result.status === 'pending';
+            this.toolContext.push({ command: definition.name, omitFromEpisode: definition.omitFromEpisode || Boolean(proposal), result: observation(result) });
+          }
           if (result && typeof result === 'object' && 'content' in result && Array.isArray(result.content)) return result as Awaited<ReturnType<AgentTool['execute']>>;
           return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
         } catch (error) {
@@ -379,12 +446,14 @@ export class PiConversation {
   }
 
   private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn): Promise<void> {
+    let claimed = false;
     try {
       const journal = await origin.openSession(origin.sessionScope);
       if (!journal) throw new Error('子 agent 执行会话尚未就绪');
       try {
-        const claim = await journal.claim?.(row.id, task);
+        const claim = await journal.claim?.(row.id, task, 'child');
         if (claim?.cached) throw new Error('子 agent 标识已经执行过');
+        claimed = Boolean(journal.claim);
       } finally { await journal.close(); }
       await child.prompt(task);
       if (this.disposed) return;
@@ -397,7 +466,7 @@ export class PiConversation {
     } finally {
       if (row.text) row.text = withoutFileNames(row.text, origin.filePaths ?? []);
       this.children.delete(row.id);
-      if (!this.disposed) {
+      if (!this.disposed && claimed) {
         const journal = await origin.openSession(origin.sessionScope).catch(() => null);
         try { await journal?.finish?.(row.id, { text: row.text, ...(row.status === 'failed' ? { error: row.text } : {}) }); }
         catch { /* Retain the child settlement even if journal finalization fails. */ }
@@ -478,18 +547,20 @@ export class PiConversation {
     if (!child) return [];
     const siblings = this.saved.children.filter(row => row.origin?.requestId === child.origin?.requestId);
     const ids = new Set(siblings.map(row => row.id));
-    const calls = new Set(this.saved.messages.flatMap(item => item.role === 'toolResult' && ids.has(String(dispatchReceipt(item)?.childId)) ? [item.toolCallId] : []));
-    return this.saved.messages.filter(item => {
-      if (item.role === 'toolResult') return calls.has(item.toolCallId);
-      if (item.role === 'assistant') return item.content.some(part => part.type === 'toolCall' && calls.has(part.id));
-      return item.role === 'settlement' && ids.has(item.id) && item.id !== settlement.id;
-    });
+    const context: AgentMessage[] = [];
+    for (const item of this.saved.messages) {
+      if (item.role === 'toolResult' && ids.has(String(dispatchReceipt(item)?.childId))) {
+        const source = dispatchSource(this.saved.messages, item);
+        if (source) context.push(source, item);
+      }
+      if (item.role === 'settlement' && ids.has(item.id) && item.id !== settlement.id) context.push(item);
+    }
+    return context;
   }
   private captureDispatches(messages: AgentMessage[]) {
     for (const result of messages) {
       if (result.role !== 'toolResult' || !dispatchReceipt(result) || this.saved.messages.includes(result)) continue;
-      const source = messages.find(message => message.role === 'assistant' && message.content.some(part =>
-        part.type === 'toolCall' && part.name === 'delegate_skill' && part.id === result.toolCallId));
+      const source = dispatchSource(messages, result);
       if (source?.role !== 'assistant') continue;
       const content = source.content.filter(part => part.type === 'toolCall' && part.id === result.toolCallId);
       this.saved.messages.push({ ...source, content }, result);

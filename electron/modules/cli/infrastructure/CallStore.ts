@@ -1,7 +1,16 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { commandSourceIdentities } from '../../../../shared/cli/sourceIdentity.js';
+import type { CommandContext } from '../service/commandTypes.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { CommandTurnKind } from '../../../../shared/cli/contracts.js';
 
 export interface CallRecord {
+  kind?: CommandTurnKind;
+  replyToRequestId?: string;
+  decisionKeys?: string[];
+  visibleDecisions?: string[];
   hash: string;
   state: 'reserved' | 'done' | 'failed';
   issuedAt: number;
@@ -43,6 +52,13 @@ export class CallStore {
       if (!missing) throw error;
       this.data = emptyLedger();
     }
+  }
+
+  workflowKey(context: CommandContext, requestId: unknown): string {
+    const id = z.string().min(1).max(200).parse(requestId);
+    const keys = commandSourceIdentities(context.source).map(source =>
+      `workflow:${createHash('sha256').update(JSON.stringify([source, context.conversationId, context.senderId ?? '', id])).digest('hex')}`);
+    return keys.find(key => this.data.calls[key]) ?? keys[0];
   }
 
   save(): void {

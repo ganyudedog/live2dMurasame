@@ -8,7 +8,7 @@ export const openCommandSession = async (scope: CommandScope): Promise<CommandSe
   return {
     recordSpan: async span => { await api.recordSpan?.(session, span); },
     invoke: (request) => api.invoke(session, request), close: () => api.close(session),
-    claim: (requestId, text) => api.claim(session, requestId, text), finish: (requestId, result) => api.finish(session, requestId, result),
+    claim: (requestId, text, kind, replyToRequestId) => api.claim(session, requestId, text, kind, replyToRequestId), finish: (requestId, result) => api.finish(session, requestId, result),
     reply: (requestId, text) => api.reply(session, requestId, text), compact: (input) => api.compact(session, input) };
 };
 export const commandRequest = (command: string, args: Record<string, unknown> = {}): CommandRequest => ({

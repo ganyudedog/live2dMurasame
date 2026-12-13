@@ -59,7 +59,7 @@ export const runSkillLoop = async (options: SkillLoopOptions): Promise<SkillLoop
   imageStats(options.images);
   const { session, config } = options;
   const signal = options.signal ?? new AbortController().signal;
-  const claimed = await session.claim(options.requestId, options.text);
+  const claimed = await session.claim(options.requestId, options.text, 'child');
   if (claimed.cached) return claimed.cached as SkillLoopResult;
   if (claimed.compaction && options.summarize) {
     try {
@@ -69,7 +69,7 @@ export const runSkillLoop = async (options: SkillLoopOptions): Promise<SkillLoop
     } catch { /* Existing execution records remain authoritative. */ }
   }
   const definitions = await session.invoke({ command: 'commands.list', args: {}, invocationId: `${options.requestId}:catalog`, issuedAt: Date.now() }) as CommandDefinition[];
-  const available = selectSkillCommands(definitions, options.allowedCommands);
+  const available = selectSkillCommands(definitions).filter(item => !options.allowedCommands || options.allowedCommands.includes(item.name));
   const results: LoopObservation[] = [];
   const reminderAttempts = new Map<string, unknown>();
   const reminderErrors = new Set<string>();

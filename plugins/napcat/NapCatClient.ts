@@ -373,8 +373,11 @@ export class NapCatClient {
       admission.release = resolve;
     });
     const owner = message.sender.id === this.directory.ownerUserId;
+    const replyToRequestId = message.replyId
+      ? await this.options.storage.get<string>('onebot.reply.' + message.replyId) ?? `${message.self}:${message.conversationId}:${message.replyId}`
+      : undefined;
     const result = this.channel!.sendText({
-      ...turn,
+      ...turn, replyToRequestId,
       ...(images.length ? { images } : {}),
       ...(files.length ? { files } : {}),
       requestId: message.requestId,

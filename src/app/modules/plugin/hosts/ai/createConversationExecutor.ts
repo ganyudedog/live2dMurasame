@@ -70,7 +70,8 @@ export const createDefaultConversationExecutor = (
     const models = global?.llmModels ?? [];
     const { model, effort } = loadLlmSelection(models, 'chat');
     const override = request.reasoningEffort;
-    const reasoningEffort = override && models.find(entry => entry.id === model)?.efforts.includes(override) ? override : effort;
+    const supportedEfforts = models.find(entry => entry.id === model)?.efforts;
+    const reasoningEffort = override && supportedEfforts?.includes(override) ? override : effort;
     const persona = buildPersonaPrompt({ ...normalizePersona(config.modelConfig?.persona), userAddress: '' });
     const scenePrompt = request.systemPrompt?.trim() || options.systemPrompt?.trim() || '';
     // The channel supplies its own relationship, address and scene.
@@ -112,17 +113,16 @@ export const createDefaultConversationExecutor = (
         fileTexts: context.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: request.text, requestId: context.requestId, sender: request.sender, signal: context.signal, channelReady,
         sessionScope, openSession: scope => openCommandSession(scope ?? sessionScope),
-        taskReport: context.inboxItem?.kind === 'task' ? context.inboxItem : undefined,
-        allowedSkillCommands: request.isOwner === true ? undefined : ['config.get', 'config.update', ...(request.memberCommands ?? [])],
+        inboxItem: context.inboxItem,
         ...(trace.spanId ? { parent: { traceId: trace.traceId, spanId: trace.spanId } } : {}),
-        onReminder: executorOptions.onReminder ? reminder => executorOptions.onReminder!(reminder, context, options, request) : undefined,
+        onReminder: verifiedOwner && executorOptions.onReminder ? reminder => executorOptions.onReminder!(reminder, context, options, request) : undefined,
         deliver: async (id, text, origin) => {
           ensureModelPath();
           const receipt = await options.deliverReport?.({ id, requestId: origin.requestId,
             conversationId: origin.sessionScope?.conversationId ?? context.conversationId, text, sender: origin.sender, trace: origin.trace,
             isOwner: origin.sessionScope?.verifiedPrivateOwner, memoryArchive: origin.sessionScope?.memoryArchive });
           if (typeof receipt !== 'object' || !receipt.accepted) throw new Error('父 agent 回复等待渠道接受回执');
-          if (archive && modelPath) await memory.appendConversation({ modelPath, archive: origin.sessionScope?.memoryArchive ?? archive,
+          if (archive && modelPath) await memory.appendConversation({ source: options.source, modelPath, archive: origin.sessionScope?.memoryArchive ?? archive,
             isOwner: origin.sessionScope?.verifiedPrivateOwner,
             requestId: id, conversationId: origin.sessionScope?.conversationId ?? context.conversationId, sender: origin.sender,
             userText: '任务结算', assistantText: text, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
@@ -130,7 +130,7 @@ export const createDefaultConversationExecutor = (
         config: {
         apiKey: global.apiKey,
         baseURL: global.baseURL,
-        model, reasoningEffort,
+        model, reasoningEffort, supportedEfforts,
       }, reply: {
         onAttempt: data => trace.record('llm.generation.attempt', data),
         captureBenchmark: payload => trace.captureModelBenchmark(payload),
@@ -186,7 +186,7 @@ export const createDefaultConversationExecutor = (
       const completedAt = Date.now();
       if (archive && modelPath && displayText.trim()) {
         try {
-          const saved = await memory.appendConversation({
+          const saved = await memory.appendConversation({ source: options.source,
             modelPath, archive, isOwner: request.isOwner, sender: request.sender, conversationId: context.conversationId, userText: request.text, assistantText: displayText, at, receivedAt, completedAt, requestId: context.requestId, toolContext,
           });
           if (!saved) throw new Error('Memory persistence is unavailable');

@@ -108,9 +108,10 @@ const createTransport = (emit, report) => {
         const isOwner = role === 'owner';
         emit('message', {
           receivedAt, occurredAt: message.createTime > 0 ? message.createTime : undefined,
-          images, imageError, files, isOwner, isDeveloper: role === 'developer',
+          images, imageError, files, isOwner,
           ...(isOwner && message.rawContentType === 'text' ? { userText: text } : {}),
           messageId: message.messageId,
+          replyToMessageId: message.replyToMessageId,
           conversationId: message.chatId,
           conversationType: message.chatType === 'p2p' ? 'private' : 'group',
           senderId: message.senderId,
@@ -236,6 +237,7 @@ export function startService(storage, report = () => {}) {
         if (reply.deliveryId) storage.set(key, { submitting: true });
         const target = reply.chatId ? { chatId: reply.chatId } : { replyTo: reply.messageId };
         const receipt = await transport.send({ ...target, text: reply.text, ...(reply.deliveryId ? { deliveryId: id } : {}) });
+        if (reply.messageId && receipt.messageId) storage.set('replyOrigin.' + receipt.messageId, reply.deliveryId ?? 'feishu:' + reply.messageId);
         storage.set(key, { replyMessageId: receipt.messageId });
         if (!reply.deliveryId) storage.set('pendingMessages', (storage.get('pendingMessages') ?? []).filter(pending => pending !== key));
         const attempt = attempts.get(id) ?? 0;

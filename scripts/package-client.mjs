@@ -38,6 +38,7 @@ try {
       '@earendil-works/pi-coding-agent': source.dependencies['@earendil-works/pi-coding-agent'],
       '@firecrawl/anydoc': source.dependencies['@firecrawl/anydoc'],
       koffi: source.dependencies.koffi,
+      yaml: source.dependencies.yaml,
       zod: source.dependencies.zod,
     },
   }, null, 2));

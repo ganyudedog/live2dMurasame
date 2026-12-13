@@ -46,6 +46,7 @@ export interface ConversationMemoryArchive {
 }
 
 export interface ConversationRequest {
+  readonly replyToRequestId?: string;
   /** Renderer-internal marker for reminder generation requests. */
   readonly inboxKind?: 'reminder';
   readonly reminderId?: string;
@@ -55,8 +56,6 @@ export interface ConversationRequest {
   readonly images?: readonly string[];
   readonly files?: readonly import('../../../../../shared/ai/turnFiles').TurnFile[];
   readonly isOwner?: boolean;
-  /** Source plugin commands this turn may offer to a non-owner. */
-  readonly memberCommands?: readonly string[];
   /** A supported effort for this turn only. Omit to inherit the current chat selection. */
   readonly reasoningEffort?: string;
   readonly sender?: { readonly id: string; readonly displayName?: string };

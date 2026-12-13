@@ -32,10 +32,15 @@ export interface CommandContext {
   owner: string;
   requestId?: string;
   originRequestId?: string;
+  workflow?: string;
+  /** Only set by the host for the exact archived operation being resumed. */
+  approved?: boolean;
   /** 这一次宿主 span。插件的子 span 接在它下面，不能从共享 host 上读取。 */
   trace?: { traceId: string; spanId: string };
   observability?: Observability;
 }
+
+export const isOwner = (context: CommandContext) => context.local || context.verifiedPrivateOwner === true;
 
 export interface CommandCatalogEntry {
   name: string;
@@ -54,7 +59,15 @@ export interface CommandCatalogEntry {
   executionMode?: 'parallel' | 'sequential';
 }
 
+export interface CommandDependency {
+  command: string;
+  parameter: string;
+  requiredParameter: string;
+}
+
 export interface CliCommand<TArgs> {
+  requires?: CommandDependency;
+  requestKey?: (args: Record<string, unknown>) => unknown;
   audience?: 'core' | 'skill' | 'all';
   schema: { parse: (input: unknown) => TArgs };
   description: string;

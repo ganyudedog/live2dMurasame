@@ -5,7 +5,8 @@ import type { CliService } from '../cli/service/CliService.js';
 import { parseJsonSchemaArgs } from '../cli/service/jsonSchemaArgs.js';
 import { listRuntimeCliEntries } from './scanRuntimePlugins.js';
 import type { PluginStorageService } from './PluginStorageService.js';
-import type { CommandContext } from '../cli/service/commandTypes.js';
+import { z } from 'zod';
+import type { CommandContext, CommandDependency } from '../cli/service/commandTypes.js';
 import { createObservability, createSpanId, isSpanContext, spanAttributes } from '../../../shared/logging/spanContext.js';
 
 interface RuntimeCliHost {
@@ -27,7 +28,12 @@ interface RuntimeCliHost {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
+const dependency = z.strictObject({ command: z.string().min(1), parameter: z.string().min(1), requiredParameter: z.string().min(1) });
+
 interface RuntimeCliCommand {
+  requires?: CommandDependency;
+  requestKey?: (args: Record<string, unknown>) => unknown;
+  executionMode?: 'parallel' | 'sequential';
   audience: 'core' | 'skill' | 'all';
   name: string;
   skill: string;
@@ -76,6 +82,9 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
     const parameters = isRecord(item.parameters) ? item.parameters : { type: 'object', additionalProperties: false };
     return [{
       name: item.name,
+      requires: dependency.optional().parse(item.requires),
+      ...(typeof item.requestKey === 'function' ? { requestKey: item.requestKey as RuntimeCliCommand['requestKey'] } : {}),
+      ...(item.executionMode === 'sequential' ? { executionMode: 'sequential' as const } : {}),
       audience: item.audience === 'core' || item.audience === 'all' ? item.audience : 'skill',
       skill: item.skill,
       description: item.description,
@@ -91,8 +100,12 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
   });
 };
 
+interface RuntimePluginEnvironment {
+  protectedRoot: string;
+}
+
 /** 扫描插件目录并在主进程登记 CLI。执行函数来自插件自己的后端入口，不经过渲染进程。 */
-export const registerRuntimeCli = async (cli: CliService, pluginDir: string | readonly string[], log: Pick<BackendLogService, 'error' | 'open'> & Partial<Pick<BackendLogService, 'recordSpan' | 'flush'>>, storage: PluginStorageService, hostContext: CommandContext = { owner: 'local', local: true, source: 'local', conversationId: 'desktop' }): Promise<() => void> => {
+export const registerRuntimeCli = async (cli: CliService, pluginDir: string | readonly string[], log: Pick<BackendLogService, 'error' | 'open'> & Partial<Pick<BackendLogService, 'recordSpan' | 'flush'>>, storage: PluginStorageService, hostContext: CommandContext = { owner: 'local', local: true, source: 'local', conversationId: 'desktop' }, environment?: RuntimePluginEnvironment): Promise<() => void> => {
   const trace = log.open('plugins', 'plugin.cli.register');
   const parentSpanId = createSpanId();
   const startedAt = Date.now();
@@ -100,8 +113,13 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
   trace.event('plugin.scan');
   const removers: Array<() => void> = [];
   for (const entry of listRuntimeCliEntries(pluginDir)) {
+    const checkpoint = removers.length;
     try {
-      const loaded: unknown = await import(pathToFileURL(entry.servicePath).href);
+      const service: unknown = await import(pathToFileURL(entry.servicePath).href);
+      const loaded: unknown = isRecord(service) && typeof service.createPlugin === 'function'
+        ? await service.createPlugin({
+          protectedRoot: environment?.protectedRoot,
+        }) : service;
       const runtimeHost: RuntimeCliHost = {
         publishResult: (routeId, id, taskId, status, detail) => {
           if (!/^[a-f0-9]{64}$/.test(routeId) || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error('Invalid task result');
@@ -136,6 +154,9 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
       for (const command of readCommands(loaded)) {
         removers.push(cli.registerExternal(entry.id, command.name, {
           audience: command.audience,
+          requires: command.requires,
+          requestKey: command.requestKey,
+          executionMode: command.executionMode,
           skill: command.skill,
           description: command.description,
           ...(command.instructions ? { instructions: command.instructions } : {}),
@@ -162,7 +183,12 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
               storage.set('kernel.routes', entry.id + '.' + routeId, route);
               return routeId;
             };
-            return command.execute(args, observability ? { ...context, observability } : context, invocationId, { ...runtimeHost, captureReturnRoute });
+            return command.execute(args, observability ? { ...context, observability } : context, invocationId, {
+              ...runtimeHost, captureReturnRoute,
+              invoke: request => cli.invoke({
+                ...request, workflow: context.workflow, requestId: context.requestId, originRequestId: context.originRequestId,
+              }, context),
+            });
           },
         }));
         trace.event('plugin.register');
@@ -171,6 +197,7 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
         await (loaded.activate as (host: RuntimeCliHost) => void | Promise<void>)(runtimeHost);
       }
     } catch (error) {
+      for (const remove of removers.splice(checkpoint).reverse()) remove();
       const message = error instanceof Error ? error.message : String(error);
       scanFailed = true;
       log.error('plugins', 'runtimeCli.register.failed', { pluginId: entry.id, message });

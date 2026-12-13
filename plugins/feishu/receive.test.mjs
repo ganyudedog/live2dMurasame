@@ -32,10 +32,11 @@ it('dispatches two adjacent raw private messages as distinct turns', async () =>
     for (const id of ['one', 'two', 'two', 'three']) {
       await dispatcher.invoke({ schema: '2.0', header: { event_type: 'im.message.receive_v1', event_id: `event_${id}` }, event: {
         sender: { sender_type: 'user', sender_id: { open_id: id === 'one' ? 'ou_sender' : id === 'three' ? 'ou_dev' : 'ou_guest' } },
-        message: { message_id: `om_${id}`, chat_id: 'oc_chat', chat_type: 'p2p', message_type: 'text', create_time: String(Date.now()), content: JSON.stringify({ text: id }) },
+        message: { parent_id: 'om_earlier', message_id: `om_${id}`, chat_id: 'oc_chat', chat_type: 'p2p', message_type: 'text', create_time: String(Date.now()), content: JSON.stringify({ text: id }) },
       } }, { needCheck: false });
     }
     await vi.waitFor(() => expect(sendText.mock.calls.map(([request]) => [request.requestId, request.text])).toEqual([['feishu:om_one', 'one'], ['feishu:om_two', 'two'], ['feishu:om_three', 'three']]));
+    expect(sendText.mock.calls[0][0].replyToRequestId).toBe('feishu:om_earlier');
     expect(sendText.mock.calls[0][0].personalMemory).toEqual({ userText: 'one' });
     expect(sendText.mock.calls[1][0].personalMemory).toBeUndefined();
     expect(sendText.mock.calls[2][0].personalMemory).toBeUndefined();

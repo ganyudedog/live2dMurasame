@@ -183,6 +183,23 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
     client.dispose();
   }
 });
+it('maps a quoted QQ receipt to its archived request even when get_msg fails', async () => {
+  const { client, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
+    turn.emit({ status: 'done', text: '请确认' });
+  });
+  try {
+    socket.receive(group('ai 请开始'));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    socket.receive({ echo: socket.sent[0].echo, status: 'ok', retcode: 0, data: { message_id: -73 } });
+    await tick();
+    const event = group('ai 同意', 22);
+    socket.receive({ ...event, message: [{ type: 'reply', data: { id: -73 } }, ...event.message] });
+    await vi.waitFor(() => expect(socket.sent[1]?.action).toBe('get_msg'));
+    socket.ack(1, 'failed');
+    await vi.waitFor(() => expect(submissions[1]?.replyToRequestId).toBe(submissions[0].requestId));
+  } finally { await client.dispose(); }
+});
+
 it.each([
   ['completed', '是。\n核对完成。'], ['failed', '原线程已被占用，本次任务未启动。'],
 ])('returns the %s result through the original QQ route and remembers its receipt after reload', async (status, detail) => {

@@ -5,6 +5,7 @@ export type ControlPanelTabKey =
   | 'model-motions'
   | 'model-interaction'
   | 'ai-settings'
+  | 'ai-workflows'
   | 'ai-persona'
   | (string & {});
 

@@ -27,6 +27,6 @@ export const skillText = (name: string, commands: CommandDefinition[]): string =
     || commands.filter((definition) => definition.skill === name).map((definition) => `${definition.name}: ${definition.description}`).join('\n');
 };
 
-export const selectSkillCommands = (catalog: CommandDefinition[], allowed?: readonly string[]) => catalog.filter(item =>
-  item.audience !== 'core' && item.skill !== 'management' && (!allowed || allowed.includes(item.name)));
+export const selectSkillCommands = (catalog: CommandDefinition[]) => catalog.filter(item =>
+  item.audience !== 'core' && item.skill !== 'management');
 export const commandToolName = (name: string) => name.startsWith('pi.') ? name.slice(3) : name.replaceAll('.', '_');

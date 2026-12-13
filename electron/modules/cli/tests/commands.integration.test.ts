@@ -1,3 +1,5 @@
+import { registerRuntimeCli } from '../../plugins/registerRuntimeCli.js';
+import { PluginStorageService } from '../../plugins/PluginStorageService.js';
 import { environmentFixture } from './environmentFixture.js';
 import { PluginCliGrants } from '../infrastructure/PluginCliGrants.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -144,7 +146,7 @@ describe('CLI dispatch, persistence and host policy', () => {
     expect(live.root.settings.shellReadRoots).toEqual([fs.realpathSync(readable)]);
     const visible = await runtime.cli.invoke(request('config.get', { scope: 'global' }), context) as { value: Record<string, unknown> };
     expect(visible.value.shellReadRoots).toEqual([fs.realpathSync(readable)]);
-    const remote = { ...context, local: false, source: 'plugin:example', owner: 'remote' };
+    const remote = { ...context, local: false, source: 'plugin:example', owner: 'remote', verifiedPrivateOwner: true };
     await expect(updatePolicy(runtime.cli, { shellReadRoots: [] }, remote)).rejects.toThrow('local access');
     await expect(updatePolicy(runtime.cli, { pluginCliWhitelist: [] }, remote)).rejects.toThrow('local access');
     await expect(updatePolicy(runtime.cli, { shellReadRoots: [path.join(dir, 'missing')] })).rejects.toThrow('existing directory');
@@ -248,6 +250,201 @@ describe('CLI dispatch, persistence and host policy', () => {
     const catalog = await runtime.cli.invoke(request('commands.list'), remote) as Array<{ name: string }>;
     expect(catalog.some((item) => item.name === 'agent.settings.update')).toBe(false);
     await expect(runtime.cli.invoke(request('agent.settings.get'), remote)).rejects.toThrow('unavailable');
+  });
+
+  it('keeps the caller and workflow when a plugin invokes another command', async () => {
+    const { runtime: { cli }, dir } = await setup();
+    await updatePolicy(cli, { pluginCliWhitelist: [{ pluginId: 'example', cliEnabled: true }] });
+    const folder = path.join(dir, 'relay');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify({
+      id: 'live2d.relay', name: 'Relay', version: '1.0.0', permissions: ['commands.register'],
+    }));
+    fs.writeFileSync(path.join(folder, 'cli.js'),       `export const commands = [{
+        name: 'relay.run', skill: 'relay', description: 'Invoke a second command',
+        execute: (args, ctx, id, host) => host.invoke({
+          invocationId: id + '-nested', issuedAt: Date.now(), command: 'target.read', args: {},
+        }),
+      }];`);
+    cleanup.push(await registerRuntimeCli(cli, dir, { error: vi.fn(), open: () => ({ traceId: '', event() {} }) },
+      new PluginStorageService({ directory: path.join(dir, 'storage') })));
+    cli.register('target.read', { skill: 'target', description: 'Read', schema: z.strictObject({}),
+      execute: (_, caller) => ({ senderId: caller.senderId, origin: caller.originRequestId }) });
+    const member = { owner: 'member', local: false, source: 'plugin:example', conversationId: 'group', senderId: '123' };
+    const flow = { name: 'relay', scope: { channels: ['group'] }, description: 'Relay', body: 'Forward request.', commands: ['relay.run'] };
+    const run = () => cli.invoke({ ...request('relay.run'), workflow: flow.name, requestId: 'child', originRequestId: 'parent' }, member);
+    await cli.invoke(request('workflow.create', flow), context);
+    await expect(run()).rejects.toThrow('未授权');
+    await cli.invoke(request('workflow.update', { ...flow, commands: [...flow.commands, 'target.read'] }), context);
+    await expect(run()).resolves.toEqual({ senderId: '123', origin: 'parent' });
+  });
+
+  it('authorizes Feishu block updates together with reads of the same document', async () => {
+    const { runtime: { cli }, dir } = await setup();
+    await updatePolicy(cli, { pluginCliWhitelist: [{ pluginId: 'example', cliEnabled: true }] });
+    fs.symlinkSync(path.resolve('plugins/feishu'), path.join(dir, 'feishu'), 'junction');
+    const storage = new PluginStorageService({ directory: path.join(dir, 'storage') });
+    storage.set('live2d.feishu', 'settings', { enabled: false, appId: 'fixture', appSecret: 'fixture' });
+    cleanup.push(await registerRuntimeCli(cli, dir, { error: vi.fn(), open: () => ({ traceId: '', event() {} }) }, storage));
+    const member = { owner: 'member', local: false, source: 'plugin:example', conversationId: 'group' };
+    const read = 'feishu.docx.read';
+    const update = 'feishu.docx.update';
+    const flow = { name: 'edit', scope: { channels: ['group'] }, description: 'Edit a document', body: 'Read first.' };
+    const run = (command: string, args = {}) => cli.invoke({ ...request(command, args), workflow: flow.name }, member);
+    const readOnly = { [read]: { document: 'docA' } };
+    await cli.invoke(request('workflow.create', { ...flow, commands: [read], constraints: readOnly }), context);
+    const save = (commands: string[], constraints: object) => cli.invoke(request('workflow.update', { ...flow, commands, constraints }), context);
+    await expect(save([update], {})).rejects.toThrow(read);
+    await expect(save([read, update], readOnly)).rejects.toThrow('相同');
+    await expect(save([read, update], { ...readOnly, [update]: { documentId: 'docB' } })).rejects.toThrow('相同');
+    const catalog = await run('commands.list') as { commands: { name: string }[] };
+    expect(catalog.commands.map(entry => entry.name)).toEqual([read]);
+    const block = { block_id: 'b1', text: { elements: [{ text_run: { content: 'original' } }] } };
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('Unexpected HTTP call'));
+    cleanup.push(() => { fetch.mockRestore(); });
+    await expect(run(update, { documentId: 'docA', block })).rejects.toThrow('未授权');
+    await save([read, update], { ...readOnly, [update]: { documentId: 'docA' } });
+    await expect(run(read, { document: 'docB' })).rejects.toThrow('约束');
+    await expect(run(update, { documentId: 'docB', block })).rejects.toThrow('约束');
+    expect(fetch).not.toHaveBeenCalled();
+    const token = () => Response.json({ code: 0, tenant_access_token: 'fixture' });
+    fetch.mockResolvedValueOnce(token()).mockResolvedValueOnce(Response.json({ code: 0, data: { items: [block] } }))
+      .mockResolvedValueOnce(token()).mockResolvedValueOnce(Response.json({ code: 0, data: {} }));
+    const page = await run(read, { document: 'docA' }) as { documentId: string; items: typeof block[] };
+    page.items[0].text.elements[0].text_run.content = 'edited';
+    await run(update, { documentId: page.documentId, block: page.items[0] });
+    expect(fetch.mock.calls[1][0]).toContain('/documents/docA/blocks?');
+    expect(fetch.mock.calls[3]).toEqual([expect.stringContaining('/documents/docA/blocks/b1'),
+      expect.objectContaining({ method: 'PATCH', body: expect.stringContaining('edited') })]);
+  });
+
+  it('keeps drafts editable and exposes only complete saved skills to the runtime', async () => {
+    const { runtime: { cli, workflows } } = await setup();
+    const { editWorkflow } = await import('../../../interface/ipc/workflowEditor.js');
+    const edit = (action: string, input = {}) => editWorkflow(workflows, cli, { action, ...input });
+    const key = 'collect';
+    const draft = '收集反馈';
+    const source = '---\nname: collect\ndescription: Collect\nscope: {channels: ["*"]}\ncommands: [jobs.run]\n---\n收集反馈';
+    expect(edit('inspect', { source })).toMatchObject({ name: key });
+    expect(edit('list')).toEqual([]);
+    expect(edit('save', { key, source: draft, previous: null })).toHaveProperty('issue');
+    expect(edit('read', { key })).toBe(draft);
+    expect(edit('list')).toEqual([{ key, issue: expect.any(String) }]);
+    expect(() => edit('save', { key, source, previous: null })).toThrow('已存在');
+    expect(() => edit('save', { key: '../escape', source, previous: null })).toThrow();
+    const list = () => cli.invoke(request('workflow.list'), context);
+    expect(await list()).toEqual([]);
+    edit('save', { key, source, previous: draft });
+    expect(await list()).toMatchObject([{ name: key }]);
+    expect(() => edit('save', { key, source: draft, previous: draft })).toThrow('文件已更改');
+    expect(() => edit('delete', { key, previous: draft })).toThrow('文件已更改');
+    edit('delete', { key, previous: source });
+    expect(edit('list')).toEqual([]);
+  });
+
+  it('imports a private copy, verifies disk policies again and isolates other workflows', async () => {
+    const { runtime: { cli }, dir } = await setup();
+    const external = path.join(dir, 'external');
+    fs.mkdirSync(external);
+    await updatePolicy(cli, { shellReadRoots: [dir], pluginCliWhitelist: [{ pluginId: 'example', cliEnabled: true }] });
+    const member = { source: 'plugin:example', conversationId: 'qq:group:123', local: false, owner: 'member' };
+    const file = path.join(external, 'SKILL.md');
+    const managed = path.join(dir, 'appdata/skills/collect/SKILL.md');
+    const metadata = { name: 'collect', description: 'Collect feedback', scope: { channels: [member.conversationId] },
+      commands: ['jobs.run'], constraints: { 'jobs.run': { workspaceId: 'feedback' } } };
+    const call = (command: string, args: Record<string, unknown> = {}) => cli.invoke(request(command, args), context);
+    fs.writeFileSync(file, `---
+name: collect
+---
+Incomplete`);
+    await expect(call('workflow.import', { path: file })).rejects.toThrow();
+    expect(fs.existsSync(path.dirname(managed))).toBe(false);
+    fs.writeFileSync(file, `---
+name: collect
+description: Collect feedback
+scope:
+  channels: [qq:group:123]
+commands: [jobs.run]
+constraints:
+  jobs.run: { workspaceId: feedback }
+---
+Only collect feedback.`);
+    await expect(call('workflow.import', { path: file })).resolves.toEqual(metadata);
+    const original = fs.readFileSync(managed, 'utf8');
+    fs.writeFileSync(file, original.replace('feedback', 'changed'));
+    await expect(call('workflow.import', { path: file })).rejects.toThrow('已存在');
+    await expect(call('workflow.import', { path: managed })).rejects.toThrow('用户数据');
+    await expect(call('pi.read', { path: managed })).rejects.toThrow();
+    await expect(call('workflow.list')).resolves.toEqual([metadata]);
+    await expect(cli.invoke(request('workflow.list'), member)).resolves.toEqual([{ name: 'collect', description: metadata.description }]);
+    await expect(cli.invoke(request('workflow.list'), { ...member, conversationId: 'qq:group:999' })).resolves.toEqual([]);
+    const catalog = await cli.invoke({ ...request('commands.list'), workflow: 'collect' }, member) as { commands: { name: string }[]; body: string };
+    expect(catalog.commands.map(item => item.name)).toEqual(['jobs.run']);
+    expect(catalog.body).toBe('Only collect feedback.');
+    const item = { ...metadata, body: 'Changed' };
+    await expect(call('workflow.create', item)).rejects.toThrow('已存在');
+    const rename = fs.renameSync;
+    const interrupted = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === managed) throw Error('interrupted');
+      return rename(from, to);
+    });
+    try {
+      await expect(call('workflow.update', item)).rejects.toThrow('interrupted');
+    } finally { interrupted.mockRestore(); }
+    expect(fs.readdirSync(path.dirname(managed))).toEqual(['SKILL.md']);
+    expect(fs.readFileSync(managed, 'utf8')).toBe(original);
+    await expect(call('workflow.delete', { name: 'missing' })).rejects.toThrow();
+    for (const action of ['list', 'create', 'update', 'delete', 'import']) {
+      await expect(call('workflow.create', { ...item, name: 'invalid', constraints: {}, commands: ['workflow.' + action] })).rejects.toThrow();
+    }
+    expect(fs.readFileSync(managed, 'utf8')).toBe(original);
+    await call('workflow.create', { ...item, name: 'other' });
+    const other = path.join(dir, 'appdata/skills/other/SKILL.md');
+    const before = fs.readFileSync(other, 'utf8');
+    const submit = () => cli.invoke({ ...request('jobs.run', { workspaceId: 'feedback', prompt: 'note' }), workflow: 'collect' }, member);
+    await expect(submit()).resolves.toMatchObject({ status: 'running' });
+    await call('workflow.update', { ...item, scope: { channels: ['another'] } });
+    await expect(submit()).rejects.toThrow('未授权');
+    await expect(call('workflow.update', { ...item, commands: ['missing.tool'], constraints: {} })).rejects.toThrow('缺少可用能力');
+    fs.writeFileSync(managed, `---
+name: collect
+description: Collect feedback
+scope: {channels: [qq:group:123]}
+commands: [jobs.run, missing.tool]
+---
+Only collect feedback.`);
+    await expect(call('workflow.list')).resolves.toMatchObject([{ name: 'other' }]);
+    await expect(submit()).rejects.toThrow('缺少可用能力');
+    await call('workflow.delete', { name: 'collect' });
+    expect(fs.existsSync(path.dirname(managed))).toBe(false);
+    expect(fs.readFileSync(other, 'utf8')).toBe(before);
+  });
+
+  it('checks workflow access before reserving, joining or replaying the same invocation', async () => {
+    const { runtime: { cli } } = await setup();
+    await updatePolicy(cli, { pluginCliWhitelist: [{ pluginId: 'example', cliEnabled: true }] });
+    const member = { owner: 'member', local: false, source: 'plugin:example', conversationId: 'group' };
+    const flow = { name: 'notes', scope: { channels: ['group'] }, description: 'Read notes', body: 'Read notes.' };
+    const allow = { ...flow, commands: ['notes.read'] };
+    const deny = { ...flow, commands: ['jobs.run'] };
+    const input = { ...request('notes.read'), workflow: flow.name };
+    const submit = () => cli.invoke(input, member);
+    let finish!: (text: string) => void;
+    const execute = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    cli.register('notes.read', { skill: 'notes', description: 'Read', schema: z.strictObject({}), execute });
+    await cli.invoke(request('workflow.create', deny), context);
+    await expect(submit()).rejects.toThrow('未授权');
+    await cli.invoke(request('workflow.update', allow), context);
+    const first = submit();
+    const concurrent = submit();
+    await cli.invoke(request('workflow.update', deny), context);
+    await expect(submit()).rejects.toThrow('未授权');
+    finish('note');
+    await expect(Promise.all([first, concurrent])).resolves.toEqual(['note', 'note']);
+    await expect(submit()).rejects.toThrow('未授权');
+    await cli.invoke(request('workflow.update', allow), context);
+    await expect(submit()).resolves.toBe('note');
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it('persists workflow claims and refuses uncertain replay across restart', async () => {

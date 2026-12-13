@@ -1,3 +1,4 @@
+import type { MessageDecisions } from '../../service/MessageDecisions.js';
 import { z } from 'zod';
 import type { ModelCommandDependencies } from '../../../modelenv/application/updateModelConfiguration.js';
 import type { CliService } from '../../service/CliService.js';
@@ -12,7 +13,18 @@ export const registerCoreQueryCommands = (
   cli: CliService,
   dependencies: ModelCommandDependencies,
   conversations: ToolConversationService,
+  messages: MessageDecisions,
 ): void => {
+  cli.register('decision.resolve', {
+    audience: 'core', skill: 'decision', executionMode: 'sequential',
+    description: '只根据提出者本人或主人在本条消息明确表达的同意或拒绝，选择 decisions 中对应的 pending 项。引用只定位目标。多项时若目标不明确先询问。每项只能抉择一次，按执行结果回复。',
+    schema: z.strictObject({ id: z.string().uuid(), approved: z.boolean() }),
+    execute: ({ id, approved }, context) => {
+      const path = dependencies.live2dEnvironmentService.snapshot().activeModelPath;
+      if (typeof path !== 'string' || !path) throw Error('未选择模型');
+      return messages.resolve(cli, context, path, id, approved);
+    },
+  });
   cli.register('memory.history', {
     audience: 'core',
     skill: 'memory',
@@ -33,11 +45,14 @@ export const registerCoreQueryCommands = (
           maxChars: 12000,
         });
       }
-      return dependencies.modelEnvironmentService.loadRecentMemoryTurns(modelPath, {
+      const history = dependencies.modelEnvironmentService.loadRecentMemoryTurns(modelPath, {
         archive,
         includePersonal,
         limit: 10,
       });
+      if (!history || typeof history !== 'object' || !('turns' in history) || !Array.isArray(history.turns)) return history;
+      const decisions = cli.isAvailable(context) ? messages.view(context, modelPath, history.turns) : [];
+      return decisions.length ? { ...history, decisions } : history;
     },
   });
 

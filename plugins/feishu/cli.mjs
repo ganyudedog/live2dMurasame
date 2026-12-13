@@ -26,10 +26,6 @@ const request = async (credentials, path, init = {}) => {
 };
 let registering = false;
 async function createApplication({ name, description }, _context, _invocationId, host) {
-  if (_context.source === 'plugin:live2d.feishu') {
-    const incoming = _context.requestId?.startsWith('feishu:') && host.storage.get(`message.${_context.requestId.slice(7)}`);
-    if (!(incoming?.isOwner || incoming?.isDeveloper) || incoming.senderId !== _context.senderId || incoming.conversationId !== _context.conversationId) throw new Error('创建应用需要开发者身份');
-  }
   if (registering) throw new Error('已有应用正在等待飞书授权');
   registering = true;
   try {
@@ -275,12 +271,14 @@ const told = '把返回的 url 原样写进回复。结果里有 error 时说明
 export const commands = [
   {
     name: 'feishu.docx.read', skill: 'feishu', description: '读取飞书文档链接或 ID，返回正文块和可用于编辑的 block_id。',
-    instructions: '遇到飞书 docx 或 wiki 文档链接时，用 feishu.docx.read 读取目标。按需用 pageToken 翻页。只有用户明确要求修改时，才修改目标块 elements 中的文字，保留其余元素，然后把 documentId 和修改后的完整块传给 feishu.docx.update。',
+    instructions: '遇到飞书 docx 或 wiki 文档链接时，用 feishu.docx.read 读取目标。按需用 pageToken 翻页。',
     parameters: { type: 'object', required: ['document'], properties: { document: { type: 'string' }, pageToken: { type: 'string' } }, additionalProperties: false },
     execute: readDocument,
   },
   {
     name: 'feishu.docx.update', skill: 'feishu', description: '更新已读取文档块的文本元素。传入 documentId 和修改后的完整块。',
+    requires: { command: 'feishu.docx.read', parameter: 'documentId', requiredParameter: 'document' },
+    instructions: '更新前先用 feishu.docx.read 读取目标块。只有用户明确要求修改时，才修改目标块 elements 中的文字，保留其余元素。创建更新工作流时同时列出读写命令，读取的 document 与更新的 documentId 绑定同一个文档 ID。',
     parameters: { type: 'object', required: ['documentId', 'block'], properties: {
       documentId: { type: 'string' }, blockId: { type: 'string', description: '可省略，若提供须与 block.block_id 一致' },
       block: { type: 'object', description: 'feishu.docx.read 返回的一个完整文本类块，保留 block_id 和修改后的 elements' },

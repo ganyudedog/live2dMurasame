@@ -293,7 +293,7 @@ export class LlmService {
         fileTexts: options.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: cleanText, requestId, signal: options.signal, channelReady,
         sessionScope: { source: 'local', conversationId: 'desktop' },
-        taskReport: options.inboxItem?.kind === 'task' ? options.inboxItem : undefined,
+        inboxItem: options.inboxItem,
         openSession: () => this.openCommands?.() ?? Promise.resolve(null),
         ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
         onReminder: options.reminderChannel?.onReminder,
@@ -307,6 +307,7 @@ export class LlmService {
           apiKey: resolved.apiKey,
           baseURL: resolved.baseURL,
           model: resolved.model,
+          supportedEfforts: models?.find(entry => entry.id === resolved.model)?.efforts,
           temperature: resolved.temperature, reasoningEffort: options.reasoningEffort,
         },
         reply: {

@@ -21,8 +21,7 @@ export interface CoreAgentOptions {
   signal?: AbortSignal;
   channelReady?: Promise<void>;
   parent?: { traceId: string; spanId: string };
-  taskReport?: ConversationInboxItem;
-  allowedSkillCommands?: readonly string[];
+  inboxItem?: ConversationInboxItem;
   fileTexts?: string[];
   reply?: Stage2LLMRequest;
   onReminder?: (request: ReminderToolRequest) => Promise<unknown> | unknown;
@@ -61,7 +60,7 @@ export async function runCoreAgent(options: CoreAgentOptions): Promise<CoreAgent
   imageStats(options.reply?.images);
   options.signal?.throwIfAborted();
   const reply = options.reply;
-  const report = options.taskReport;
+  const report = options.inboxItem?.kind === 'task' ? options.inboxItem : undefined;
   let settlement: Settlement | undefined;
   if (report) {
     if (report.status !== 'completed' && report.status !== 'failed') throw new Error('只有 completed 或 failed 可以进入父 agent');
@@ -70,18 +69,21 @@ export async function runCoreAgent(options: CoreAgentOptions): Promise<CoreAgent
   }
   const persona = [
     '需要调用工具时直接使用原生工具调用，省略正文。',
-    '对话和查询命令解决不了的事就派工。派工失败或结算里没有所要的结果，就告诉用户办不到，不用记忆、印象或猜测补上。',
+    options.sessionScope && options.sessionScope.source !== 'local' && !options.sessionScope.verifiedPrivateOwner
+      ? '只有请求符合当前工作流描述时才能点名派工，否则直接对话。'
+      : '对话和查询命令解决不了的事就派工。',
+    '派工失败或结算里没有所要的结果，就告诉用户办不到，不用记忆、印象或猜测补上。',
     buildStage2SystemPrompt({ ...reply, speechEnabled: reply?.speechEnabled === true }),
     formatLocalClock(),
   ].join('\n');
-  const text = [reply?.presenceLine, options.text].filter(Boolean).join('\n');
   const format = (messages: string[]) => formatReply(messages, reply);
   // Previously cached turns contain plain prose.
   const readReply = (text: string) => text.trimStart().startsWith('{') ? text : format([text]);
   const result = await options.conversation.run({
-    requestId: options.requestId, text, fileTexts: options.fileTexts, images: reply?.images, sender: options.sender,
+    requestId: options.requestId, text: options.text, fileTexts: options.fileTexts, images: reply?.images, sender: options.sender,
+    kind: options.inboxItem?.kind, replyToRequestId: options.inboxItem?.replyToRequestId, presenceLine: reply?.presenceLine,
     trace: options.parent, settlement, channelReady: options.channelReady, signal: options.signal, sessionScope: options.sessionScope,
-    config: options.config, persona, allowedSkillCommands: options.allowedSkillCommands,
+    config: options.config, persona,
     openSession: options.openSession,
     formatReply: format,
     deliver: async (id, text, origin) => {

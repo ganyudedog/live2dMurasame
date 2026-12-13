@@ -1,5 +1,6 @@
 import type { MemoryRepository } from '../../modules/modelenv/application/ModelEnvironmentService.js';
 import {
+  type ArchivedDecision,
   loadModelMemoryDocuments,
   loadRecentModelMemoryTurns,
   recallModelMemoryEpisodes,
@@ -15,6 +16,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
 export class JsonModelMemoryRepository implements MemoryRepository {
+  private readonly decisionsFor?: (conversation: Record<string, unknown>) => ArchivedDecision[] | undefined;
+
+  constructor(decisionsFor?: (conversation: Record<string, unknown>) => ArchivedDecision[] | undefined) {
+    this.decisionsFor = decisionsFor;
+  }
+
   load(modelPath: string): unknown {
     return loadModelMemoryDocuments(modelPath);
   }
@@ -35,7 +42,8 @@ export class JsonModelMemoryRepository implements MemoryRepository {
   }
 
   appendConversation(modelPath: string, conversation: unknown): unknown {
-    return appendModelMemoryConversation(modelPath, conversation);
+    const decisions = isRecord(conversation) ? this.decisionsFor?.(conversation) : undefined;
+    return appendModelMemoryConversation(modelPath, conversation, decisions);
   }
 
   updateCore(modelPath: string, content: unknown): unknown {

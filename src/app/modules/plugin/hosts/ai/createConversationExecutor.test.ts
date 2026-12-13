@@ -436,5 +436,6 @@ it('an existing channel follows host selection and supports an unauthenticated e
   expect(replyModel).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'second' }), expect.objectContaining({ reasoningEffort: 'high' }));
   config.globalModelConfig = { apiKey: '', baseURL: 'new-url', llmModels: [{ id: 'new-first', efforts: ['none'], effortsSource: 'probe', probedAt: 2 }] };
   await execute(options, { text: '换接口后的下一轮', reasoningEffort: 'low' }, { ...context, requestId: 'second-request' });
-  expect(replyModel).toHaveBeenLastCalledWith({ apiKey: '', baseURL: 'new-url', model: 'new-first', reasoningEffort: 'none' }, expect.objectContaining({ reasoningEffort: 'none' }));
+  expect(replyModel).toHaveBeenLastCalledWith({ apiKey: '', baseURL: 'new-url', model: 'new-first', reasoningEffort: 'none',
+    supportedEfforts: ['none'] }, expect.objectContaining({ reasoningEffort: 'none' }));
 });

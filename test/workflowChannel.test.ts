@@ -1,0 +1,94 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { IpcMain } from 'electron';
+import { z } from 'zod';
+import { fixtureCall, fixtureStream, fixtureText } from './piModelFixture';
+import { registerCliIpc } from '../electron/interface/ipc/registerCliIpc';
+import { CliService } from '../electron/modules/cli/service/CliService';
+import { CallStore } from '../electron/modules/cli/infrastructure/CallStore';
+import { PiFileAccess } from '../electron/modules/cli/infrastructure/PiFileAccess';
+import { WorkflowDirectory, registerWorkflowCommands } from '../electron/modules/cli/infrastructure/commands/registerWorkflowCommands';
+import { ConversationScheduler } from '../src/app/modules/plugin/hosts/ai/ConversationScheduler';
+import { createDefaultConversationExecutor } from '../src/app/modules/plugin/hosts/ai/createConversationExecutor';
+
+const stream = vi.hoisted(() => vi.fn());
+vi.mock('@earendil-works/pi-ai/api/openai-completions', () => ({ stream }));
+afterEach(() => vi.unstubAllGlobals());
+
+it('routes owner setup, member dispatch and ordinary chat through inbox, bound IPC and the original channel', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-channel-'));
+  const conversationId = 'qq:group:123';
+  const source = 'plugin:example';
+  const directory = new WorkflowDirectory(root);
+  const cli = new CliService(new CallStore(path.join(root, 'calls.json')), { read: () => [source], write: vi.fn() }, undefined, undefined, directory);
+  registerWorkflowCommands(cli, directory, new PiFileAccess(() => ({ roots: [], denied: [root] })));
+  const write = vi.fn(() => ({ accepted: true }));
+  cli.registerExternal('documents', 'document.append', { skill: 'documents', description: 'append feedback',
+    schema: z.strictObject({ target: z.string(), note: z.string() }), execute: write });
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const release = registerCliIpc({ cli, ipcMain: {
+    handle: (key: string, fn: (...args: unknown[]) => unknown) => handlers.set(key, fn),
+    removeHandler: (key: string) => handlers.delete(key),
+  } as unknown as IpcMain });
+  const event = { senderFrame: { url: 'app://desktop' }, sender: { id: 1, once: vi.fn() } };
+  const invoke = vi.spyOn(cli, 'invoke');
+  const methods = ['open', 'claim', 'invoke', 'finish', 'reply', 'close'];
+  vi.stubGlobal('window', { CliAPI: Object.fromEntries(methods.map(method => [method,
+    async (...args: unknown[]) => handlers.get('cli:' + method)!(event, ...args)])) });
+  const trace = { record: vi.fn(), end: vi.fn(), fail: vi.fn() };
+  const execute = createDefaultConversationExecutor({ globalModelConfig: {
+    llmModels: [{ id: 'fixture', efforts: ['low'], effortsSource: 'probe', probedAt: 1 }], apiKey: 'fixture',
+  } } as never, { contextRegistry: { register: () => ({ beginTrace: () => trace, dispose: vi.fn() }) } } as never);
+  const scheduler = new ConversationScheduler(execute);
+  const report = vi.fn(async () => ({ accepted: true as const }));
+  const channel = scheduler.openChannel({ source, conversationId: 'bridge', interaction: { mode: 'queue' }, deliverReport: report });
+  const response = vi.fn();
+  channel.onResponse(response);
+  const definition = { name: 'feedback', description: '收集反馈', scope: { channels: [conversationId] },
+    commands: ['document.append'], constraints: { 'document.append': { target: 'fixed' } }, body: '记录到指定文档' };
+  let phase = 'save';
+  stream.mockImplementation(fixtureStream(({ messages, tools }) => {
+    const names = tools.map(item => item.function.name);
+    const result = [...messages].reverse().find(item => item.role === 'toolResult');
+    if (names.includes('workflow_list')) {
+      if (phase === 'chat') return fixtureText('你好');
+      if (!result) return fixtureCall('delegate_skill', phase === 'save' ? { task: '保存工作流' } : { task: '记录反馈', workflow: 'feedback' });
+      const receipt = JSON.stringify(result.content);
+      if (receipt.includes('child saved')) return fixtureText('已保存');
+      if (receipt.includes('child appended')) return fixtureText('反馈已记录');
+      return fixtureText('处理中');
+    }
+    if (phase === 'save') return result ? fixtureText(result.isError ? 'failed' : 'child saved') : fixtureCall('workflow_create', definition);
+    expect(names).toEqual(['document_append']);
+    return result ? fixtureText(result.isError ? 'failed' : 'child appended') : fixtureCall('document_append', { target: 'fixed', note: '反馈' });
+  }));
+  try {
+    for (const [id, text, reply] of [['save', '保存工作流', '已保存'], ['collect', '记录反馈', '反馈已记录'], ['chat', '你好', '你好']]) {
+      phase = id;
+      invoke.mockClear();
+      expect(channel.sendText({ requestId: id, conversationId, text, sender: { id: id === 'save' ? 'owner' : 'member' }, isOwner: id === 'save' }).accepted).toBe(true);
+      await vi.waitFor(() => {
+        expect(trace.fail.mock.calls).toEqual([]);
+        expect(id === 'chat' ? response : report).toHaveBeenCalledWith(expect.objectContaining({ requestId: id, conversationId, text: reply }));
+      });
+      const calls = invoke.mock.calls.map(([input]) => input as { command: string; workflow?: string });
+      if (id === 'save') {
+        expect(calls.some(call => call.command === 'workflow.create')).toBe(true);
+        expect(new WorkflowDirectory(root).load('feedback', { source, conversationId, owner: 'member', local: false })).toEqual(definition);
+        expect(write).not.toHaveBeenCalled();
+      } else if (id === 'collect') {
+        expect(calls).toEqual(expect.arrayContaining([expect.objectContaining({ command: 'document.append', workflow: 'feedback' })]));
+        expect(write).toHaveBeenCalledOnce();
+      } else {
+        expect(calls.map(call => call.command)).toEqual(['commands.list', 'workflow.list']);
+        expect(response).toHaveBeenCalledWith(expect.objectContaining({ requestId: id, text: reply, status: 'done' }));
+      }
+    }
+  } finally {
+    scheduler.dispose();
+    release();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

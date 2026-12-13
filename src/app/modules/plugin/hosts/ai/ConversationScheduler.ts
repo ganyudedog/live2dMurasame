@@ -293,6 +293,7 @@ class PluginConversationChannel implements ConversationChannel {
       item: {
         kind: request.inboxKind === 'reminder' ? 'reminder' : 'user', requestId,
         source: this.options.source, channelKey: this.options.conversationId, conversationId,
+        replyToRequestId: request.replyToRequestId,
         body: text, isOwner: request.isOwner === true, sender: request.sender,
         archive: request.memoryArchive, images: request.images, reminderId: request.reminderId, files: request.files,
       },

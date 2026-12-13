@@ -112,8 +112,11 @@ export class Outbox {
         }
         return;
       }
+      const data = receipt.data as { message_id?: string | number } | undefined;
+      if (!record.reminder && data?.message_id !== undefined) {
+        await this.storage.set('onebot.reply.' + data.message_id, record.id);
+      }
       if (record.report) {
-        const data = receipt.data as { message_id?: string | number } | undefined;
         await this.storage.set(seenKey(record.id), data?.message_id !== undefined ? String(data.message_id) : true);
       }
       if (record.reminder)

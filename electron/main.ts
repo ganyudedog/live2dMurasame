@@ -23,6 +23,7 @@ import { registerTtsDiagnosticsIpc } from './utils/ttsDiagnostics.js';
 import { createSubtitleModule } from './modules/subtitle/module.js';
 import { createCliModule } from './modules/cli/module.js';
 import { registerCliIpc } from './interface/ipc/registerCliIpc.js';
+import { editWorkflow } from './interface/ipc/workflowEditor.js';
 import { registerRuntimeCli } from './modules/plugins/registerRuntimeCli.js';
 import { resolveRuntimePluginFile, scanRuntimePluginManifests } from './modules/plugins/scanRuntimePlugins.js';
 
@@ -234,7 +235,7 @@ const { scheduleApplyAutoLaunchSetting, flushPendingAutoLaunchSetting } = create
 });
 const modelEnvironmentService = new ModelEnvironmentService({
     repository: new JsonModelEnvironmentRepository(),
-    memoryRepository: new JsonModelMemoryRepository(),
+    memoryRepository: new JsonModelMemoryRepository(turn => cliRuntime?.decisions.forArchive(turn)),
     log: backendLog,
 });
 const live2dEnvironmentService = new Live2dEnvironmentService({
@@ -422,6 +423,11 @@ app.whenReady().then(async () => {
         }
     });
     ipcMain.handle('ddd:system:plugins:list', () => scanRuntimePluginManifests(live2dEnvironmentService.root.pluginDir));
+    ipcMain.handle('workflow:editor', (event, input: unknown) => {
+        if (event.sender !== controlPanelWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw Error('仅限控制面板');
+        if (!cliRuntime) throw Error('工作流目录尚未就绪');
+        return editWorkflow(cliRuntime.workflows, cliRuntime.cli, input);
+    });
     if (!isDevServerMode) {
         protocol.handle('app', (request) => {
             try {
@@ -483,7 +489,9 @@ app.whenReady().then(async () => {
             live2dEnvironmentService, modelEnvironmentService,
             sendAll: applicationIpc.sendAll, publishSnapshot: applicationIpc.publishSnapshot,
         });
-        releaseRuntimeCli = await registerRuntimeCli(cliRuntime.cli, live2dEnvironmentService.root.pluginDir, backendLog, pluginStorageService);
+        releaseRuntimeCli = await registerRuntimeCli(cliRuntime.cli, live2dEnvironmentService.root.pluginDir, backendLog, pluginStorageService, undefined, {
+            protectedRoot: app.getPath('userData'),
+        });
         stopCliIpc = registerCliIpc({ ipcMain, cli: cliRuntime.cli });
     } catch (error: unknown) {
         stopCliIpc?.();

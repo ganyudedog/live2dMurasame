@@ -174,7 +174,21 @@ const ensureEpisodeArchive = (modelPath: string, archive: unknown): MemoryPaths 
   return { episodesDir, statePath: path.join(episodesDir, 'state.json') };
 };
 
+export interface ArchivedDecision {
+  id: string;
+  source: string;
+  pluginId?: string;
+  workflow?: string;
+  command: string;
+  args: Record<string, unknown>;
+  originRequestId: string;
+  requestId: string;
+  status: 'pending' | 'approved' | 'rejected';
+  decidedByRequestId?: string;
+}
+
 interface EpisodeInput {
+  decisions?: ArchivedDecision[];
   toolContext?: unknown;
   requestId?: unknown;
   userText?: unknown;
@@ -188,7 +202,7 @@ interface EpisodeInput {
   conversationCount?: number;
 }
 
-const toEpisodeBlock = ({ userText, assistantText, sender, conversationId, toolContext, requestId, origin, receivedAt, completedAt, at = Date.now(), conversationCount = 0 }: EpisodeInput) => {
+const toEpisodeBlock = ({ decisions, userText, assistantText, sender, conversationId, toolContext, requestId, origin, receivedAt, completedAt, at = Date.now(), conversationCount = 0 }: EpisodeInput) => {
   const date = safeDate(at);
   const time = new Date(at as number).toLocaleTimeString('zh-CN', {
     timeZone: APP_TIME_ZONE, hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -196,7 +210,7 @@ const toEpisodeBlock = ({ userText, assistantText, sender, conversationId, toolC
   const senderRecord = isRecord(sender) ? sender : undefined;
   const metadata = JSON.stringify({
     sender: typeof senderRecord?.id === 'string' ? { id: senderRecord.id } : undefined,
-    conversationId, occurredAt: at, receivedAt, completedAt, origin: archiveOf(origin) ?? undefined,
+    decisions, conversationId, occurredAt: at, receivedAt, completedAt, origin: archiveOf(origin) ?? undefined,
     requestId: typeof requestId === 'string' ? requestId : undefined,
   }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
   const quote = (text: unknown): string => String(text ?? '').trim().split(/\r?\n/).map((line) => `> ${line}`).join('\n');
@@ -303,6 +317,7 @@ const migrateLegacyMemory = (modelPath: string, paths: MemoryPaths): MemoryState
 };
 
 interface EpisodeBlock {
+  decisions?: ArchivedDecision[];
   occurredAt?: number;
   receivedAt?: number;
   completedAt?: number;
@@ -342,6 +357,7 @@ const parseEpisodeBlocks = (content: unknown, date: string): EpisodeBlock[] => {
     return {
       date,
       time,
+      ...(Array.isArray(metadata.decisions) ? { decisions: metadata.decisions as ArchivedDecision[] } : {}),
       occurredAt: finiteNumber(metadata.occurredAt) ? metadata.occurredAt : undefined,
       receivedAt: finiteNumber(metadata.receivedAt) ? metadata.receivedAt : undefined,
       completedAt: finiteNumber(metadata.completedAt) ? metadata.completedAt : undefined,
@@ -353,7 +369,7 @@ const parseEpisodeBlocks = (content: unknown, date: string): EpisodeBlock[] => {
       requestId: typeof metadata.requestId === 'string' ? metadata.requestId : undefined,
       sender: isRecord(metadata.sender) && typeof metadata.sender.id === 'string' ? { id: metadata.sender.id, ...(typeof metadata.sender.displayName === 'string' ? { displayName: metadata.sender.displayName } : {}) } : undefined,
       conversationId: metadata.conversationId,
-      rawText: block.trim(),
+      rawText: Array.isArray(metadata.decisions) ? block.trim().replace(/^<!-- turn-meta:.*? -->\r?\n/m, '') : block.trim(),
     };
   }).filter((block) => block.userText || block.assistantText);
 };
@@ -611,7 +627,8 @@ export const loadRecentModelMemoryTurns = (modelPath: string, query: unknown = {
     }
   }
   turns.sort((a, b) => eventTime(a) - eventTime(b) || a.conversationCount - b.conversationCount);
-  return { turns: turns.slice(-count).map(({ rawText: _raw, ...turn }) => turn) };
+  return { turns: turns.slice(-count).map(({ rawText: _raw, decisions, ...turn }) =>
+    decisions?.length ? { ...turn, hasDecisions: true } : turn) };
 };
 
 export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}) => {
@@ -715,7 +732,68 @@ const episodeToolContext = (value: unknown): unknown => {
   return JSON.stringify({ ...context, results });
 };
 
-export const appendModelMemoryConversation = (modelPath: string, conversation: unknown) => withMemoryLock(modelPath, () => {
+function decisionMetadata(content: string) {
+  const entries: { raw: string; metadata: JsonRecord; items: ArchivedDecision[] }[] = [];
+  for (const match of content.matchAll(/^<!-- turn-meta:(.*?) -->$/gm)) {
+    if (!match[1].includes('"decisions":')) continue;
+    try {
+      const metadata = asObject(JSON.parse(match[1]));
+      if (Array.isArray(metadata.decisions)) entries.push({ raw: match[0], metadata, items: metadata.decisions });
+    } catch { /* Ignore damaged metadata as in parseEpisodeBlocks. */ }
+  }
+  return entries;
+}
+
+type CanDecide = (item: ArchivedDecision, senderId: string | undefined, conversationId: unknown) => boolean;
+
+export function readArchiveDecisions(modelPath: string, archive: unknown, canDecide: CanDecide, recent: Map<string, string>, quote?: string) {
+  const paths = ensureEpisodeArchive(modelPath, archive);
+  const today = safeDate(Date.now());
+  const dates = quote ? listEpisodeDates(paths).reverse() : new Set(recent.values());
+  const found: ArchivedDecision[] = [];
+  for (const date of dates) {
+    if (episodeAgeDays(date) > EPISODE_RETENTION_DAYS) continue;
+    for (const block of readEpisodeView(paths.episodesDir, date, today)) {
+      if (!block.decisions || !block.requestId) continue;
+      for (const item of block.decisions) {
+        if (!canDecide(item, block.sender?.id, block.conversationId)) continue;
+        const matches = quote ? quote === item.originRequestId || quote === item.requestId || quote === block.requestId
+          : recent.has(block.requestId);
+        if (matches) found.push(item);
+      }
+    }
+  }
+  return found;
+}
+
+export function decideArchivedOperation(modelPath: string, archive: unknown, canDecide: CanDecide, id: string,
+  requestId: string, approved: boolean, validate: (item: ArchivedDecision) => void) {
+  return withMemoryLock(modelPath, () => {
+    const paths = ensureEpisodeArchive(modelPath, archive);
+    for (const date of listEpisodeDates(paths).reverse()) {
+      if (episodeAgeDays(date) > EPISODE_RETENTION_DAYS) continue;
+      const file = path.join(paths.episodesDir, date + '.md');
+      const content = readText(file);
+      for (const { raw, metadata, items } of decisionMetadata(content)) {
+        const sender = metadata.sender;
+        const senderId = isRecord(sender) && typeof sender.id === 'string' ? sender.id : undefined;
+        const item = items.find(row => row.id === id && canDecide(row, senderId, metadata.conversationId));
+        if (!item) continue;
+        if (item.status !== 'pending' || item.originRequestId === requestId) throw Error('该操作已抉择或需要后续消息');
+        if (approved) validate(item);
+        item.status = approved ? 'approved' : 'rejected';
+        item.decidedByRequestId = requestId;
+        const encoded = JSON.stringify(metadata).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
+        atomicWrite(file, content.replace(raw, () => '<!-- turn-meta:' + encoded + ' -->'));
+        evictEpisodeView(file);
+        return item;
+      }
+    }
+    throw Error('找不到对应归档，请重新发起操作');
+  });
+}
+
+export const appendModelMemoryConversation = (modelPath: string, conversation: unknown, proposals: ArchivedDecision[] = []) => withMemoryLock(modelPath, () => {
   const source = asObject(conversation);
   const paths = ensureEpisodeArchive(modelPath, source.archive);
   const state = readState(paths.statePath);
@@ -724,17 +802,27 @@ export const appendModelMemoryConversation = (modelPath: string, conversation: u
   pruneExpiredEpisodes(paths, Date.now(), state);
   if (typeof source.toolContext === 'string' && Buffer.byteLength(source.toolContext, 'utf8') > 24 * 1024) throw new Error('Tool context exceeds episode budget');
   // A retried final response must not duplicate an episode or relationship evidence.
-  if (typeof source.requestId === 'string' && listEpisodeDates(paths).some((date) =>
-    parseEpisodeBlocks(readText(path.join(paths.episodesDir, `${date}.md`)), date).some((turn) =>
-      turn.requestId === source.requestId && turn.conversationId === source.conversationId
-      && turn.sender?.id === (isRecord(source.sender) ? source.sender.id : undefined)))) {
-    return readModelMemorySnapshot(modelPath, source.archive);
+  let decisions = proposals;
+  if (typeof source.requestId === 'string') {
+    for (const date of listEpisodeDates(paths)) {
+      const content = readText(path.join(paths.episodesDir, date + '.md'));
+      const blocks = parseEpisodeBlocks(content, date);
+      if (blocks.some(turn => turn.requestId === source.requestId
+        && turn.conversationId === source.conversationId && turn.sender?.id === (isRecord(source.sender) ? source.sender.id : undefined))) {
+        return readModelMemorySnapshot(modelPath, source.archive);
+      }
+      // A child settlement and the original reply can both reference the same operation.
+      if (decisions.length) {
+        const existing = new Set(blocks.flatMap(block => block.decisions?.map(item => item.id) ?? []));
+        decisions = decisions.filter(item => !existing.has(item.id));
+      }
+    }
   }
   state.conversationCount += 1;
   const at = finiteNumber(source.at) ? Math.floor(source.at) : Date.now();
   state.lastConversationAt = Math.max(state.lastConversationAt, at);
   const toolContext = episodeToolContext(source.toolContext);
-  const { date, block } = toEpisodeBlock({ ...source, at, origin: source.origin ?? source.archive, toolContext, conversationCount: state.conversationCount });
+  const { date, block } = toEpisodeBlock({ ...source, decisions: decisions.length ? decisions : undefined, at, origin: source.origin ?? source.archive, toolContext, conversationCount: state.conversationCount });
   const episodePath = path.join(paths.episodesDir, `${date}.md`);
   const content = readText(episodePath, `# 对话片段 ${date}\n`);
   if (Buffer.byteLength(content + block, 'utf8') > MAX_EPISODE_BYTES) throw new Error('当天记忆归档超过 512 KB，已停止追加');

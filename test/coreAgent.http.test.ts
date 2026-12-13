@@ -346,12 +346,12 @@ describe('Pi core HTTP tool calls and parent replies', () => {
     });
     const conversation = new PiConversation(crypto.randomUUID());
     const options = { conversation, config: http.config, text: '已执行', requestId: 'external-report', openSession: async () => session(), deliver: vi.fn(),
-      taskReport: { kind: 'task' as const, requestId: 'external-report', taskId: 'existing-task', reportId: 'external-report',
+      inboxItem: { kind: 'task' as const, requestId: 'external-report', taskId: 'existing-task', reportId: 'external-report',
         source: 'plugin:qq', conversationId: 'room', isOwner: true, body: '已执行', status: 'completed' } };
     expect((await runCoreAgent(options)).rawText).toContain('外部任务完成了');
     expect((await runCoreAgent(options)).rawText).toContain('外部任务完成了');
     expect(http.bodies).toHaveLength(1);
-    await expect(runCoreAgent({ ...options, requestId: 'queued', taskReport: { ...options.taskReport, status: 'queued' } })).rejects.toThrow();
+    await expect(runCoreAgent({ ...options, requestId: 'queued', inboxItem: { ...options.inboxItem, status: 'queued' } })).rejects.toThrow();
     expect(http.bodies).toHaveLength(1);
     conversation.dispose();
   });

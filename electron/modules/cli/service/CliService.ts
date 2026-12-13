@@ -1,11 +1,14 @@
+import { isOwner } from './commandTypes.js';
+import type { WorkflowDirectory } from '../infrastructure/commands/registerWorkflowCommands.js';
 import type { PluginCliGrantStore } from './PluginCliGrantStore.js';
 import type { ToolConversationService } from './ToolConversationService.js';
 import { operationText } from '../domain/toolConversation.js';
-import type { CommandClaim } from '../../../../shared/cli/contracts.js';
+import type { CommandClaim, CommandTurnKind } from '../../../../shared/cli/contracts.js';
 import { isBoundaryTrace } from '../../../../shared/logging/boundaryTrace.js';
 import { createSpanId, isSpanContext } from '../../../../shared/logging/spanContext.js';
 import type { BackendLogService } from '../../logging/BackendLogService.js';
 import { canonicalCommandSource, commandSourceIdentities } from '../../../../shared/cli/sourceIdentity.js';
+import type { MessageDecisions } from './MessageDecisions.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { CallStore } from '../infrastructure/CallStore.js';
@@ -17,6 +20,7 @@ const envelope = z.object({
   requestId: z.string().max(200).optional(),
   originRequestId: z.string().max(200).optional(),
   command: z.string().max(100),
+  workflow: z.string().min(1).max(80).optional(),
   args: z.record(z.string(), z.unknown()),
   traceId: z.string().min(1).max(200).optional(),
   spanId: z.string().regex(/^[0-9a-f]{16}$/).optional(),
@@ -24,6 +28,8 @@ const envelope = z.object({
 }).strict();
 
 interface StoredCommand {
+  requires?: CliCommand<unknown>['requires'];
+  requestKey?: CliCommand<unknown>['requestKey'];
   audience: CommandCatalogEntry['audience'];
   schema: { parse: (input: unknown) => unknown };
   description: string;
@@ -56,6 +62,7 @@ const jsonSchemaOf = (schema: { parse: (input: unknown) => unknown }): Record<st
 /**
  * Command registration, authorization, runtime validation, and idempotent dispatch.
  */
+const REMOTE_DISABLED = 'Remote command capability is not enabled for this plugin source';
 const COMMAND_NAME = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/;
 const COMMAND_SKILL = /^[a-z][a-z0-9-]{0,32}$/;
 const COMMAND_OWNER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,80}$/;
@@ -65,13 +72,18 @@ export class CliService {
   private readonly owners = new Map<string, string>();
   private readonly pending = new Map<string, Promise<unknown>>();
 
+  private readonly captureDecision?: MessageDecisions['capture'];
+  private readonly workflows?: WorkflowDirectory;
   private readonly grants?: PluginCliGrantStore;
   private readonly store: CallStore;
   private readonly conversations?: ToolConversationService;
   private readonly log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>;
 
-  constructor(store: CallStore, grants?: PluginCliGrantStore, conversations?: ToolConversationService, log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>) {
+  constructor(store: CallStore, grants?: PluginCliGrantStore, conversations?: ToolConversationService, log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>, workflows?: WorkflowDirectory,
+    captureDecision?: MessageDecisions['capture']) {
+    this.captureDecision = captureDecision;
     this.store = store;
+    this.workflows = workflows;
     this.grants = grants;
     this.conversations = conversations;
     this.log = log;
@@ -81,6 +93,8 @@ export class CliService {
     if (this.commands.has(name)) throw new Error(`Duplicate command: ${name}`);
     const instructions = definition.instructions?.trim();
     this.commands.set(name, {
+      requires: definition.requires,
+      requestKey: definition.requestKey,
       audience: definition.audience ?? 'skill',
       executionMode: definition.executionMode,
       schema: definition.schema,
@@ -135,30 +149,23 @@ export class CliService {
 
   authorize(context: CommandContext): void {
     if (!this.isAvailable(context)) {
-      throw new Error('Remote command capability is not enabled for this plugin source');
+      throw new Error(REMOTE_DISABLED);
     }
   }
 
-  workflowKey(context: CommandContext, requestId: unknown): string {
-    const id = z.string().min(1).max(200).parse(requestId);
-    const keys = commandSourceIdentities(context.source).map(source =>
-      `workflow:${createHash('sha256').update(JSON.stringify([source, context.conversationId, context.senderId ?? '', id])).digest('hex')}`);
-    return keys.find(key => this.store.data.calls[key]) ?? keys[0];
-  }
-
-  claim(context: CommandContext, requestId: unknown, text: unknown): CommandClaim {
+  claim(context: CommandContext, requestId: unknown, text: unknown, kind: CommandTurnKind = 'user', replyToRequestId?: string): CommandClaim {
     const body = z.string().parse(text);
-    const key = this.workflowKey(context, requestId);
+    const key = this.store.workflowKey(context, requestId);
     const legacyKey = `workflow:${createHash('sha256').update(`${context.owner}\0${String(requestId)}`).digest('hex')}`;
     if (this.store.data.calls[legacyKey]) throw new Error('Legacy request has no conversation scope; inspect its task status before submitting a new request');
-    const hash = createHash('sha256').update(body).digest('hex');
+    const hash = createHash('sha256').update(replyToRequestId ? JSON.stringify([body, replyToRequestId]) : body).digest('hex');
     const previous = this.store.data.calls[key];
     if (previous) {
       if (previous.hash !== hash) throw new Error('Request ID reused with different text');
       if (previous.state === 'done') return { cached: previous.result };
       throw new Error('This request is already executing or was interrupted; inspect task status before sending a new request');
     }
-    this.store.data.calls[key] = { hash, state: 'reserved', issuedAt: Date.now() };
+    this.store.data.calls[key] = { hash, state: 'reserved', issuedAt: Date.now(), kind, replyToRequestId };
     this.store.save();
     return this.conversations?.claim(context, String(requestId), body) ?? {};
   }
@@ -166,7 +173,7 @@ export class CliService {
   finish(context: CommandContext, requestId: unknown, result: unknown): void {
     const loopError = isRecord(result) && result.error !== undefined ? z.string().max(4000).parse(result.error) : undefined;
     if (JSON.stringify(result).length > 50000) throw new Error('Workflow result too large');
-    const record = this.store.data.calls[this.workflowKey(context, requestId)];
+    const record = this.store.data.calls[this.store.workflowKey(context, requestId)];
     if (!record) throw new Error('Workflow is not reserved');
     record.state = 'done';
     record.result = result;
@@ -187,42 +194,128 @@ export class CliService {
     return context.local || (context.verifiedPrivateOwner === true && this.isAvailable(context));
   }
 
-  list(context: CommandContext): CommandCatalogEntry[] {
+  workflowCapabilities() {
+    return [...this.commands].filter(([name, definition]) => this.workflowEligible(name, definition))
+      .map(([name, definition]) => ({ name, description: definition.description, requires: definition.requires,
+        parameters: definition.toJsonSchema().properties }));
+  }
+
+  private workflowEligible(name: string, definition: StoredCommand) {
+    return !definition.localOnly && definition.audience !== 'core' && definition.skill !== 'management'
+      && !name.startsWith('workflow.') && !name.startsWith('pi.') && name !== 'files.read';
+  }
+
+  validateWorkflow(item: { commands: string[]; constraints: Record<string, Record<string, unknown>> }) {
+    for (const name of item.commands) {
+      const definition = this.commands.get(name);
+      if (!definition || !this.workflowEligible(name, definition)) throw Error('工作流缺少可用能力：' + name);
+      const dependency = definition.requires;
+      if (!dependency) continue;
+      const { command, parameter, requiredParameter } = dependency;
+      if (!item.commands.includes(command) || !this.commands.has(command)) {
+        throw Error(name + ' 依赖 ' + command + '，请将两者一起写入 commands');
+      }
+      const value = item.constraints[name]?.[parameter];
+      const required = item.constraints[command]?.[requiredParameter];
+      if (value !== required) {
+        throw Error(name + '.' + parameter + ' 与 ' + command + '.' + requiredParameter + ' 必须绑定相同的值');
+      }
+    }
+  }
+
+  private access(context: CommandContext, workflowName?: string) {
     const granted = this.isAvailable(context);
-    return [...this.commands].filter(([name, definition]) => (context.local || !definition.localOnly)
-      && name !== 'files.read'
-      && (!name.startsWith('pi.') || this.canReadFiles(context))
-      && (granted || definition.audience === 'core')).map(([name, definition]) => ({
-      name,
-      audience: definition.audience,
-      executionMode: definition.executionMode,
-      description: definition.description,
-      skill: definition.skill,
-      parameters: definition.toJsonSchema(),
-      ...(definition.instructions ? { instructions: definition.instructions } : {}),
-      ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
-      ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: definition.journalExcludedArgs } : {}),
-      ...(definition.turnImageArgument ? { turnImageArgument: definition.turnImageArgument } : {}),
-      ...(definition.taskIdArgument ? { taskIdArgument: definition.taskIdArgument } : {}),
-    }));
+    if (workflowName && !granted) throw Error(REMOTE_DISABLED);
+    const workflow = workflowName ? this.workflows?.load(workflowName, context) : undefined;
+    if (workflowName && !workflow) throw Error('工作流不可用');
+    if (workflow) this.validateWorkflow(workflow);
+
+    const owner = isOwner(context);
+    const denial = (name: string, definition: StoredCommand) => {
+      if (name === 'decision.resolve' && !granted) return 'Command unavailable';
+      if (definition.localOnly && !context.local) return 'Command unavailable';
+      // Uploaded attachments are validated by the file reader and never exposed as agent tools.
+      if (name === 'files.read') return workflow ? 'Command unavailable' : undefined;
+      if (definition.audience !== 'core' && !granted) return REMOTE_DISABLED;
+      if (name.startsWith('pi.') && !(granted && owner)) return 'Command unavailable';
+      if (workflow) {
+        if (definition.audience === 'core' || definition.skill === 'management') return 'Command unavailable';
+        if (!workflow.commands.includes(name)) return '工作流未授权此命令';
+      } else if (!owner && definition.audience !== 'core') {
+        return 'Command unavailable outside an authorized workflow';
+      }
+    };
+    return { workflow, denial };
+  }
+
+  list(context: CommandContext): CommandCatalogEntry[] {
+    return this.catalog(this.access(context).denial);
+  }
+
+  private catalog(denial: (name: string, definition: StoredCommand) => string | undefined): CommandCatalogEntry[] {
+    return [...this.commands].filter(([name, definition]) => name !== 'files.read' && !denial(name, definition))
+      .map(([name, definition]) => ({
+        name,
+        audience: definition.audience,
+        executionMode: definition.executionMode,
+        description: definition.description,
+        skill: definition.skill,
+        parameters: definition.toJsonSchema(),
+        ...(definition.instructions ? { instructions: definition.instructions } : {}),
+        ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
+        ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: definition.journalExcludedArgs } : {}),
+        ...(definition.turnImageArgument ? { turnImageArgument: definition.turnImageArgument } : {}),
+        ...(definition.taskIdArgument ? { taskIdArgument: definition.taskIdArgument } : {}),
+      }));
+  }
+
+  private authorizedArgs(name: string, definition: StoredCommand, input: unknown, { workflow, denial }: ReturnType<CliService['access']>) {
+    const denied = denial(name, definition);
+    if (denied) throw Error(denied);
+    const args = definition.schema.parse(input);
+    for (const [key, expected] of Object.entries(workflow?.constraints[name] ?? {})) {
+      if (!isRecord(args) || !Object.hasOwn(args, key) || args[key] !== expected) throw Error('工作流参数不符合约束: ' + key);
+    }
+    return args;
+  }
+
+  prepareExecution(operation: { command: string; pluginId?: string; args: Record<string, unknown> }, context: CommandContext, invocationId: string) {
+    const { command, pluginId } = operation;
+    const definition = this.commands.get(command);
+    if (!definition || this.owners.get(command) !== pluginId) throw Error('原命令当前不可用');
+    const args = this.authorizedArgs(command, definition, operation.args, this.access(context, context.workflow));
+    return () => definition.execute(args, context, invocationId);
   }
 
   async invoke(input: unknown, context: CommandContext): Promise<unknown> {
     const request = envelope.parse(input);
     const carried = { traceId: request.traceId, boundary: request.boundary };
     if (isBoundaryTrace(carried)) this.log?.lineage(carried.traceId, carried.boundary, 'cli.execute');
-    if (request.command === 'commands.list') return this.list(context);
+    const access = this.access(context, request.workflow);
+    if (request.command === 'commands.list') {
+      const { workflow, denial } = access;
+      const commands = this.catalog(denial);
+      return workflow ? { body: workflow.body, commands, constraints: workflow.constraints } : commands;
+    }
     const definition = this.commands.get(request.command);
-    if (!definition || (definition.localOnly && !context.local)) throw new Error('Command unavailable');
-    // files.read validates local paths separately and accepts member uploads.
-    if (definition.audience !== 'core' && request.command !== 'files.read') this.authorize(context);
-    if (request.command.startsWith('pi.') && !this.canReadFiles(context)) throw new Error('Command unavailable');
-    const args = definition.schema.parse(request.args);
+    if (!definition) throw Error('Command unavailable');
+    const args = this.authorizedArgs(request.command, definition, request.args, access);
     if (Date.now() - request.issuedAt > 86400000 || request.issuedAt > Date.now() + 60000) {
       throw new Error('Invocation expired; explicitly submit a new request');
     }
     // Attachment bytes and extracted text must never enter the durable command journal.
-    if (request.command === 'files.read') return definition.execute(args, context, request.invocationId);
+    if (request.command === 'files.read') {
+      return definition.execute(args, context, request.invocationId);
+    }
+    return this.invokeOnce(request, context, definition, args);
+  }
+
+  private invokeOnce(request: z.infer<typeof envelope>, context: CommandContext, definition: StoredCommand, args: unknown) {
+    const origin = request.originRequestId ?? request.requestId;
+    if (origin && definition.requestKey && isRecord(args)) {
+      const target = definition.requestKey(args);
+      request.invocationId = 'once:' + createHash('sha256').update(JSON.stringify([request.command, origin, target])).digest('hex');
+    }
     const keys = commandSourceIdentities(context.source).map(source => {
       const boundOwner = JSON.stringify([context.source, context.conversationId, context.senderId ?? '']);
       const owner = context.owner === boundOwner ? JSON.stringify([source, context.conversationId, context.senderId ?? '']) : context.owner;
@@ -231,7 +324,7 @@ export class CliService {
     const key = keys.find(candidate => this.store.data.calls[candidate]) ?? keys[0];
     const legacyKey = createHash('sha256').update(`${context.owner}\0${request.invocationId}`).digest('hex');
     if (this.store.data.calls[legacyKey]) throw new Error('Legacy invocation has no conversation scope; inspect state before submitting a new invocation');
-    const hash = createHash('sha256').update(JSON.stringify(canonical([request.command, args]))).digest('hex');
+    const hash = createHash('sha256').update(JSON.stringify(canonical(request.workflow ? [request.command, args, request.workflow] : [request.command, args]))).digest('hex');
     const previous = this.store.data.calls[key];
     if (previous) {
       if (previous.hash !== hash) throw new Error('Invocation conflict: parameters changed');
@@ -249,14 +342,16 @@ export class CliService {
     const operation = { invocationId: request.invocationId, command: request.command, args: operationText(journalArgs) };
     const carriedSpan = { traceId: request.traceId, spanId: request.spanId };
     const parent = isSpanContext(carriedSpan) ? carriedSpan : undefined;
-    const pluginId = parent ? this.owners.get(request.command) : undefined;
+    const pluginId = this.owners.get(request.command);
     const spanId = parent ? createSpanId() : undefined;
     const pluginSpanId = parent && pluginId ? createSpanId() : undefined;
     const startedAt = Date.now();
     const traced = {
       ...context,
+      approved: false,
       requestId: request.requestId ?? request.invocationId,
       originRequestId: request.originRequestId,
+      workflow: request.workflow,
       ...(parent && spanId ? { trace: { traceId: parent.traceId, spanId: pluginSpanId ?? spanId } } : {}),
     };
     const finishSpan = (status: 'ok' | 'error') => {
@@ -272,7 +367,13 @@ export class CliService {
       });
     };
     if (request.requestId) this.conversations?.operation(context, request.requestId, { ...operation, status: 'pending' });
-    const run = Promise.resolve().then(() => definition.execute(args, traced, request.invocationId)).then((result) => {
+    const execute = async () => {
+      const result = await definition.execute(args, traced, request.invocationId);
+      if (!isRecord(result) || result.needsDecision !== true) return result;
+      if (!this.captureDecision || !isRecord(args)) throw Error('该操作需要用户在可归档的对话中发起');
+      return this.captureDecision(traced, request.command, args, key, pluginId);
+    };
+    const run = execute().then((result) => {
       this.store.data.calls[key] = { hash, state: 'done', issuedAt: request.issuedAt, result };
       this.store.save();
       if (request.requestId) this.conversations?.operation(context, request.requestId,

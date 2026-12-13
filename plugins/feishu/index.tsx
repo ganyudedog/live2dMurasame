@@ -31,9 +31,8 @@ export const feishuPlugin: PluginDefinition = {
         return 'pending';
       },
       source: `plugin:${context.manifest.id}`, conversationId: 'feishu', interaction: { mode: 'concurrent', maxConcurrent: 4, maxQueued: 8 }, speakLang: 'auto' });
-    type Message = { receivedAt?: number; occurredAt?: number; messageId: string; conversationId: string; conversationType: 'private' | 'group'; senderId: string; senderName?: string; text: string; isOwner?: boolean; isDeveloper?: boolean; userText?: string; fileCount?: number; imageCount?: number; imageError?: string };
+    type Message = { replyToMessageId?: string; receivedAt?: number; occurredAt?: number; messageId: string; conversationId: string; conversationType: 'private' | 'group'; senderId: string; senderName?: string; text: string; isOwner?: boolean; userText?: string; fileCount?: number; imageCount?: number; imageError?: string };
     let active = true;
-    const documentCommands = ['feishu.docx.read', 'feishu.docx.update', 'feishu.docx.create', 'feishu.docx.applyMarkdown', 'feishu.board.create', 'feishu.bitable.create'];
     const waiting = new Map<string, (text?: string) => void>();
     const occurrences = new Map<string, string>();
     const deliveryKey = async (id: string) => {
@@ -75,8 +74,7 @@ export const feishuPlugin: PluginDefinition = {
           waiting.set(requestId, finish);
           signal?.addEventListener('abort', abort, { once: true });
           const result = channel.sendText({ requestId, conversationId, text: task, sender, inboxKind: 'reminder', reminderId: id,
-            memoryArchive: record.history?.archive, isOwner: role === 'owner',
-            memberCommands: role === 'developer' ? [...documentCommands, 'feishu.app.create'] : documentCommands });
+            memoryArchive: record.history?.archive, isOwner: role === 'owner' });
           if (!result.accepted) finish();
         });
       }
@@ -109,7 +107,10 @@ export const feishuPlugin: PluginDefinition = {
       const relationship = message.isOwner ? await context.host.ai?.getRelationship?.().catch(() => null) : null;
       if (!active) return;
       const result = channel.sendText({ ...(images ? { images } : {}), files, isOwner: message.isOwner === true,
-        memberCommands: message.isDeveloper ? [...documentCommands, 'feishu.app.create'] : documentCommands, text: message.text, requestId: `feishu:${message.messageId}`, conversationId: message.conversationId,
+        replyToRequestId: message.replyToMessageId
+          ? await storage.get<string>('replyOrigin.' + message.replyToMessageId) ?? 'feishu:' + message.replyToMessageId
+          : undefined,
+        text: message.text, requestId: `feishu:${message.messageId}`, conversationId: message.conversationId,
         ...(message.isOwner && message.userText ? { personalMemory: { userText: message.userText } } : {}),
         ...(relationship?.line ? { systemPrompt: relationship.line } : {}),
         occurredAt: message.occurredAt, receivedAt: message.receivedAt,

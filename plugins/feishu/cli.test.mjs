@@ -16,7 +16,7 @@ describe('feishu.app.create', () => {
       expect(storage.get('registrationApproval').url).toBe('https://example.test/approve');
       return { client_id: 'sample', client_secret: 'secret' };
     });
-    await expect(create(args, {}, '1', { storage })).resolves.toEqual({ appId: 'sample' });
+    await expect(create(args, { source: 'plugin:live2d.feishu', requestId: 'child' }, '1', { storage })).resolves.toEqual({ appId: 'sample' });
     expect(storage.get('settings')).toEqual({ enabled: true, appId: 'sample', appSecret: 'secret' });
     expect([...storage.keys()]).toEqual(['settings']);
     expect(storage.has('registrationApproval')).toBe(false);

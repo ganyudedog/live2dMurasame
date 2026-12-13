@@ -20,7 +20,7 @@ export class LlmMemoryRepository {
     return window.MemoryAPI?.recallEpisodes?.(payload);
   }
 
-  appendConversation(payload: { modelPath: string; archive?: PetMemoryArchive; isOwner?: boolean; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) {
+  appendConversation(payload: { modelPath: string; source?: string; archive?: PetMemoryArchive; isOwner?: boolean; sender?: { id: string; displayName?: string }; conversationId?: string; userText: string; assistantText: string; requestId?: string; toolContext?: string; at?: number; receivedAt?: number; completedAt?: number; origin?: PetMemoryArchive }) {
     return window.MemoryAPI?.appendConversation?.(payload);
   }
 

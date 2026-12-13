@@ -199,7 +199,7 @@ const CliAPI = {
   open: (scope: unknown) => ipcRenderer.invoke('cli:open', scope),
   invoke: (session: unknown, request: unknown) => ipcRenderer.invoke('cli:invoke', session, request),
   close: (session: unknown) => ipcRenderer.invoke('cli:close', session),
-  claim: (session: unknown, requestId: unknown, text: unknown) => ipcRenderer.invoke('cli:claim', session, requestId, text),
+  claim: (session: unknown, requestId: unknown, text: unknown, kind?: unknown, replyToRequestId?: unknown) => ipcRenderer.invoke('cli:claim', session, requestId, text, kind, replyToRequestId),
   finish: (session: unknown, requestId: unknown, result: unknown) => ipcRenderer.invoke('cli:finish', session, requestId, result),
   reply: (session: unknown, requestId: unknown, text: unknown) => ipcRenderer.invoke('cli:reply', session, requestId, text),
   compact: (session: unknown, input: unknown) => ipcRenderer.invoke('cli:compact', session, input),
@@ -230,3 +230,4 @@ contextBridge.exposeInMainWorld('SystemAPI', SystemAPI);
 contextBridge.exposeInMainWorld('TtsDiagnosticsAPI', TtsDiagnosticsAPI);
 contextBridge.exposeInMainWorld('PluginStorageAPI', PluginStorageAPI);
 contextBridge.exposeInMainWorld('CliAPI', CliAPI);
+contextBridge.exposeInMainWorld('workflowEditor', (input: unknown) => ipcRenderer.invoke('workflow:editor', input));

@@ -10,6 +10,7 @@ export interface ReasoningSummaryEvent {
 }
 
 export interface Stage2LLMConfig {
+  supportedEfforts?: readonly ReasoningEffort[];
   apiKey?: string;
   baseURL?: string;
   model?: string;

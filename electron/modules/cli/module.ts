@@ -1,3 +1,6 @@
+import { MessageDecisions } from './service/MessageDecisions.js';
+import { WorkflowDirectory, registerWorkflowCommands } from './infrastructure/commands/registerWorkflowCommands.js';
+import { PiFileAccess } from './infrastructure/PiFileAccess.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { normalizeShellReadRoots } from '../../dao/globalConfig.js';
@@ -53,10 +56,13 @@ export const createCliModule = ({ directory, protectedRoot, log, ...dependencies
     return { roots, denied: [...denied] };
   };
   const conversations = new ToolConversationService(new JsonToolConversationRepository(path.join(directory, 'conversations')));
-  const cli = new CliService(store, grants, conversations, log);
+  const workflows = new WorkflowDirectory(protectedRoot);
+  const decisions = new MessageDecisions(store);
+  const cli = new CliService(store, grants, conversations, log, workflows, decisions.capture);
+  registerWorkflowCommands(cli, workflows, new PiFileAccess(shellAccess));
   registerPiTools(cli, shellAccess);
   registerFileRead(cli, shellAccess);
   registerConfigCommands(cli, dependencies);
-  registerCoreQueryCommands(cli, dependencies, conversations);
-  return { cli, dispose: () => store.collect() };
+  registerCoreQueryCommands(cli, dependencies, conversations, decisions);
+  return { cli, decisions, workflows, dispose: () => store.collect() };
 };

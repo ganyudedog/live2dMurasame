@@ -8,7 +8,10 @@ export interface CommandScope {
   channelKey?: string;
   memoryArchive?: { platform: string; scope: 'group' | 'private'; id: string };
 }
+export interface WorkflowIndexEntry { name: string; description: string }
+export interface WorkflowTools { body: string; commands: CommandDefinition[]; constraints: Record<string, Record<string, unknown>> }
 export interface CommandRequest {
+  workflow?: string;
   invocationId: string;
   issuedAt: number;
   requestId?: string;
@@ -34,11 +37,12 @@ export interface CommandDefinition {
   taskIdArgument?: string;
   executionMode?: 'parallel' | 'sequential';
 }
+export type CommandTurnKind = 'user' | 'reminder' | 'task' | 'child';
 export interface CommandSession {
   recordSpan?(span: SpanRecord): Promise<void>;
   invoke(request: CommandRequest): Promise<unknown>;
   close(): Promise<void>;
-  claim(requestId: string, text: string): Promise<CommandClaim>;
+  claim(requestId: string, text: string, kind?: CommandTurnKind, replyToRequestId?: string): Promise<CommandClaim>;
   finish(requestId: string, result: unknown): Promise<void>;
   reply(requestId: string, text: string): Promise<void>;
   compact(input: ContextCompaction & { summary: string }): Promise<boolean>;
@@ -54,7 +58,7 @@ export interface CliBridgeApi {
   open(scope: CommandScope): Promise<string | null>;
   invoke(session: string, request: CommandRequest): Promise<unknown>;
   close(session: string): Promise<void>;
-  claim(session: string, requestId: string, text: string): Promise<CommandClaim>;
+  claim(session: string, requestId: string, text: string, kind?: CommandTurnKind, replyToRequestId?: string): Promise<CommandClaim>;
   finish(session: string, requestId: string, result: unknown): Promise<void>;
   reply(session: string, requestId: string, text: string): Promise<void>;
   compact(session: string, input: ContextCompaction & { summary: string }): Promise<boolean>;

@@ -186,25 +186,35 @@ describe('Pi conversation dispatch and settlement', () => {
   it('starts two independent outcome tickets concurrently and returns distinct child identities', async () => {
     const release = deferred();
     const started: string[] = [];
+    const childEfforts: unknown[] = [];
+    const parentEfforts: unknown[] = [];
     let delegated = false;
-    const stream: StreamFn = async (_model, context) => {
+    const stream: StreamFn = async (_model, context, options) => {
+      const effort = (options as { reasoningEffort?: string })?.reasoningEffort;
       if (JSON.stringify(context.messages).includes('最终文本作为结算数据')) {
+        childEfforts.push(effort);
         started.push(JSON.stringify(context.messages));
         await release.promise;
         return complete(text('已得到结果'));
       }
+      parentEfforts.push(effort);
       if (!delegated) {
         delegated = true;
         return complete(message(['查询甲的状态', '查询乙的状态'].map((task, index) => ({
-          type: 'toolCall', id: `dispatch-${index}`, name: 'delegate_skill', arguments: { task },
+          type: 'toolCall', id: `dispatch-${index}`, name: 'delegate_skill', arguments: { task, reasoningEffort: index ? 'medium' : 'high' },
         }))));
       }
       return complete(text('父回复'));
     };
     const { runtime, turn } = setup(stream);
     try {
-      await runtime.run(turn);
+      await runtime.run({ ...turn, config: { ...turn.config, reasoningEffort: 'low', supportedEfforts: ['low', 'medium', 'high'] } });
+      expect(runtime.agent.state.tools.find(tool => tool.name === 'delegate_skill')?.parameters).toMatchObject({
+        required: ['task', 'reasoningEffort'], properties: { reasoningEffort: { enum: ['low', 'medium', 'high'] } },
+      });
       await vi.waitFor(() => expect(started).toHaveLength(2));
+      expect(childEfforts.sort()).toEqual(['high', 'medium']);
+      expect(parentEfforts).toEqual(['low', 'low']);
       const receipts = runtime.agent.state.messages.flatMap(item => item.role === 'toolResult'
         ? item.content.flatMap(part => part.type === 'text' ? [JSON.parse(part.text)] : []) : []);
       expect(receipts).toEqual([expect.objectContaining({ status: 'running' }), expect.objectContaining({ status: 'running' })]);
@@ -265,14 +275,12 @@ describe('Pi conversation dispatch and settlement', () => {
   });
 
   it('joins a child settlement to a restored legacy receipt that has no stored toolCallId', async () => {
-    const storage = new Map<string, string>();
-    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
     const pending = { role: 'toolResult' as const, toolCallId: 'legacy-call', toolName: 'delegate_skill',
       content: [{ type: 'text' as const, text: JSON.stringify({ childId: 'legacy-child', status: 'running' }) }], isError: false, timestamp: 1 };
-    storage.set('live2d.pi.conversation.legacy', JSON.stringify({ submitted: {}, children: [{ id: 'legacy-child', status: 'completed' }], messages: [
+    const saved = { submitted: {}, children: [{ id: 'legacy-child', status: 'completed' }], messages: [
       { role: 'system', content: '旧角色卡', timestamp: 0 },
       message([{ type: 'toolCall', id: 'legacy-call', name: 'delegate_skill', arguments: { task: '查结果' } }]), pending, text('正在处理'),
-    ] }));
+    ] };
     const stream: StreamFn = (_model, context) => {
       const result = context.messages.find(item => item.role === 'toolResult');
       expect(JSON.stringify(result)).toContain('真实完成结果');
@@ -281,15 +289,14 @@ describe('Pi conversation dispatch and settlement', () => {
     };
     const { turn, runtime: unused } = setup(stream); unused.dispose();
     const runtime = new PiConversation('legacy', stream);
+    Object.assign(runtime['saved'], saved);
     try {
       expect((await runtime.run({ ...turn, requestId: 'child:legacy-child', text: '', settlement: { role: 'settlement', id: 'legacy-child',
         childId: 'legacy-child', status: 'completed', text: '真实完成结果', timestamp: 2 } })).text).toBe('根据结果回复');
     } finally { runtime.dispose(); }
   });
   it('attaches an external terminal report to its dispatch even after the child summary was consumed', async () => {
-    const storage = new Map<string, string>();
-    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
-    storage.set('live2d.pi.conversation.external-linked', JSON.stringify({ submitted: {}, children: [
+    const saved = { submitted: {}, children: [
       { id: 'old-child', toolCallId: 'old-call', taskIds: ['same-task'], status: 'completed', consumedBy: 'old-origin' },
       { id: 'new-child', toolCallId: 'new-call', taskIds: ['same-task'], status: 'completed', consumedBy: 'new-origin' },
     ], messages: [
@@ -299,7 +306,7 @@ describe('Pi conversation dispatch and settlement', () => {
       ...[['old-call', 'old-child'], ['new-call', 'new-child']].map(([toolCallId, childId]) => ({ role: 'toolResult', toolCallId, toolName: 'delegate_skill',
         content: [{ type: 'text', text: JSON.stringify({ childId, status: 'running' }) }], isError: false, timestamp: 1 })),
       text('任务仍在执行'),
-    ] }));
+    ] };
     const stream: StreamFn = (_model, context) => {
       const results = context.messages.filter(item => item.role === 'toolResult');
       expect(JSON.stringify(results[0])).not.toContain('后台失败详情');
@@ -309,6 +316,7 @@ describe('Pi conversation dispatch and settlement', () => {
     };
     const { turn, runtime: unused } = setup(stream); unused.dispose();
     const runtime = new PiConversation('external-linked', stream);
+    Object.assign(runtime['saved'], saved);
     try {
       const result = await runtime.run({ ...turn, requestId: 'report-final', text: '', settlement: { role: 'settlement', id: 'report-final',
         taskId: 'same-task', childId: 'new-child', status: 'failed', text: '后台失败详情', timestamp: 2 } });

@@ -1,3 +1,4 @@
+import { MessageDecisions } from '../../service/MessageDecisions.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,11 +18,12 @@ describe('core memory history command', () => {
     const loadRecentMemoryTurns = vi.fn((_, query) => query.includePersonal
       ? { turns: [{ userText: 'desktop turn' }, { userText: 'marked owner private turn' }] }
       : { turns: [{ userText: 'desktop turn' }] });
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
+    const store = new CallStore(path.join(root, 'calls.json'));
+    const cli = new CliService(store);
     registerCoreQueryCommands(cli, {
       live2dEnvironmentService: { snapshot: () => ({ activeModelPath: '/character' }) },
       modelEnvironmentService: { loadRecentMemoryTurns, recallMemoryEpisodes: vi.fn(), getMemory: vi.fn() },
-    } as never, { read: vi.fn() } as never);
+    } as never, { read: vi.fn() } as never, new MessageDecisions(store));
     const context: CommandContext = { source: 'local', conversationId: 'desktop', local: true, owner: 'local' };
     await expect(cli.invoke({ invocationId: 'history', issuedAt: Date.now(), command: 'memory.history', args: {} }, context))
       .resolves.toEqual({ turns: [{ userText: 'desktop turn' }, { userText: 'marked owner private turn' }] });

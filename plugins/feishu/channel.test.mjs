@@ -85,8 +85,9 @@ describe('Feishu channel', () => {
         ['done', '   ', '这轮对话没有生成文字回复。'],
       ]) {
         const messageId = `om_${status}`;
-        sdk.handlers.get('message')({ ...dm, messageId });
+        sdk.handlers.get('message')({ ...dm, messageId, replyToMessageId: status === 'error' ? 'om_out' : 'om_report' });
         await vi.waitFor(() => expect(sendText).toHaveBeenCalledWith(expect.objectContaining({ requestId: `feishu:${messageId}` })));
+        expect(sendText.mock.lastCall[0].replyToRequestId).toBe(status === 'error' ? 'feishu:om_in' : 'result_one');
         expect(storage.get(`message.${messageId}`).text).toBe('hello');
         sdk.reply.mockRejectedValueOnce(new Error('temporary failure'));
         sdk.reply.mockResolvedValueOnce({ code: 0, data: { message_id: `receipt_${status}` } });

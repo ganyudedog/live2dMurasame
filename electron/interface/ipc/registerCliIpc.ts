@@ -69,7 +69,9 @@ export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliSer
   });
   ipcMain.handle('cli:span', (event, session: unknown, span: unknown) => { requireSession(event, session); cli.recordAgentSpan(span); });
   ipcMain.handle('cli:invoke', (event, session: unknown, request: unknown) => cli.invoke(request, requireSession(event, session).context));
-  ipcMain.handle('cli:claim', (event, id: unknown, requestId: unknown, text: unknown) => cli.claim(requireSession(event, id).context, requestId, text));
+  ipcMain.handle('cli:claim', (event, id: unknown, requestId: unknown, text: unknown, kind?: unknown, replyToRequestId?: unknown) =>
+    cli.claim(requireSession(event, id).context, requestId, text, z.enum(['user', 'reminder', 'task', 'child']).optional().parse(kind),
+      z.string().min(1).max(200).optional().parse(replyToRequestId)));
   ipcMain.handle('cli:finish', (event, id: unknown, requestId: unknown, result: unknown) => {
     cli.finish(requireSession(event, id).context, requestId, result);
   });

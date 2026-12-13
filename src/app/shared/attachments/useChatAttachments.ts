@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ClipboardEventHandler, DragEvent } from 'react';
 import { checkImageCount, MAX_IMAGES } from '../../../../shared/ai/turnImages.js';
-import { readImageFiles } from './readImageFiles';
+import { readImageFiles } from '../images/readImageFiles';
 
 export interface ChatImageAttachment {
   id: string;
@@ -12,8 +12,8 @@ export interface ChatImageAttachment {
 const hasFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files');
 const documentName = /\.(txt|md|csv|docx|pptx?|xlsx?|pdf)$/i;
 
-export function useChatImages() {
-  const [attachments, setAttachments] = useState<ChatImageAttachment[]>([]);
+export function useChatAttachments() {
+  const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [documents, setDocuments] = useState<File[]>([]);
   const [error, setError] = useState('');
   const [reading, setReading] = useState(false);
@@ -26,13 +26,13 @@ export function useChatImages() {
   function clear() {
     revision.current++;
     setDocuments([]);
-    setAttachments([]);
+    setImages([]);
     setError('');
     setReading(false);
   }
 
-  function remove(id: string) {
-    setAttachments((current) => current.filter((item) => item.id !== id));
+  function removeImage(id: string) {
+    setImages((current) => current.filter((item) => item.id !== id));
     setError('');
   }
 
@@ -44,13 +44,13 @@ export function useChatImages() {
     const current = revision.current;
     setError('');
     try {
-      checkImageCount(attachments.length + files.length);
+      checkImageCount(images.length + files.length);
       if (docs.length) setDocuments(existing => [...existing, ...docs]);
       if (!files.length) return;
       setReading(true);
       const urls = await readImageFiles(files);
       if (revision.current !== current) return;
-      setAttachments((existing) => [...existing, ...files.map((file, index) => ({
+      setImages((existing) => [...existing, ...files.map((file, index) => ({
         id: `${file.name}:${file.lastModified}:${nextId.current++}`, name: file.name, url: urls[index],
       }))]);
     } catch (cause) {
@@ -85,16 +85,16 @@ export function useChatImages() {
     locked.current = true;
     try {
       const current = revision.current;
-      const images = attachments.length ? attachments.map(item => item.url) : undefined;
+      const urls = images.length ? images.map(item => item.url) : undefined;
       if (documents.length) {
         setReading(true);
         const files = await Promise.all(documents.map(async file => ({ name: file.name,
           bytes: new Uint8Array(await file.slice(0, 20 * 1024 * 1024 + 1).arrayBuffer()) })));
         if (current !== revision.current) return false;
-        send(images, files);
+        send(urls, files);
         setDocuments([]);
-      } else send(images);
-      setAttachments([]);
+      } else send(urls);
+      setImages([]);
       setError('');
       return true;
     } catch {
@@ -108,9 +108,9 @@ export function useChatImages() {
 
   return {
     documents, removeDocument: (index: number) => setDocuments(current => current.filter((_, i) => i !== index)),
-    attachments, error, reading, dragging: dragDepth > 0, count: attachments.length, max: MAX_IMAGES,
-    addFiles, remove, clear, dismissError: () => setError(''), onPaste, dropProps, submit,
+    images, error, reading, dragging: dragDepth > 0, hasAttachments: Boolean(images.length || documents.length), maxImages: MAX_IMAGES,
+    addFiles, removeImage, clear, dismissError: () => setError(''), onPaste, dropProps, submit,
   };
 }
 
-export type ChatImages = ReturnType<typeof useChatImages>;
+export type ChatAttachments = ReturnType<typeof useChatAttachments>;

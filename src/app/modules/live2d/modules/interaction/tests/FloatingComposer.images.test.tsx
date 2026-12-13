@@ -50,6 +50,35 @@ it('selects files in the pet composer and rejects an invalid selection before pu
   }
 });
 
+it('shows file types and sizes alongside thumbnails and removes only the chosen file', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const service = new FloatingComposerService({ composerDraft: '' } as StateBusService);
+  service.setFocused(true);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(() => root.render(<FloatingComposer service={service} style={{ left: 0, top: 0, width: 300 }} onInteractivityChange={() => {}} />));
+    const name = '季度总结与下季度产品规划-修订版.DOCX';
+    const files = [new File([new Uint8Array(1536)], name), new File([new Uint8Array(1048576)], '明细.xlsx'),
+      new File([Uint8Array.from(atob(png), char => char.charCodeAt(0))], 'test.png', { type: 'image/png' })];
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { files } });
+    await act(() => { host.querySelector('textarea')!.dispatchEvent(event); });
+    const tray = host.querySelector('[aria-label="已添加附件"]')!;
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(tray.querySelector('img')).toBeTruthy();
+    });
+    expect(tray.textContent).toContain('DOCX·1.5 KB');
+    expect(tray.textContent).toContain('XLSX·1 MB');
+    expect(tray.querySelector('[title="' + name + '"]')).toBeTruthy();
+    await act(() => tray.querySelector<HTMLButtonElement>('[aria-label="移除文件 ' + name + '"]')!.click());
+    expect(tray.textContent).not.toContain(name);
+    expect(tray.textContent).toContain('明细.xlsx');
+    expect(tray.querySelector('img')).toBeTruthy();
+  } finally { await act(() => root.unmount()); }
+});
+
 it.each(['drop', 'paste'])('submits a document without text via %s', async kind => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const bus = { composerDraft: '', publishChatRequest: vi.fn(), publishComposerDraft: vi.fn() };
@@ -60,12 +89,14 @@ it.each(['drop', 'paste'])('submits a document without text via %s', async kind 
   try {
     await act(() => root.render(<FloatingComposer service={service} style={{ left: 0, top: 0, width: 300 }} onInteractivityChange={() => {}} />));
     const bytes = new TextEncoder().encode('document');
-    const file = { name: 'sample.xlsx', type: '' };
+    const file = { name: 'sample.xlsx', type: '', size: bytes.byteLength };
     const event = new Event(kind, { bubbles: true, cancelable: true });
     Object.defineProperty(event, kind === 'drop' ? 'dataTransfer' : 'clipboardData', {
       value: { types: ['Files'], files: [{ ...file, slice: () => ({ arrayBuffer: async () => bytes.buffer }) }] },
     });
     await act(() => { host.querySelector('textarea')!.dispatchEvent(event); });
+    expect(host.querySelector('[aria-label="已添加附件"]')?.textContent).toContain('XLSX·8 B');
+    expect(host.querySelector('[aria-label="已添加附件"] svg')).toBeTruthy();
     await act(() => { host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click(); });
     expect(bus.publishChatRequest).toHaveBeenCalledOnce();
     const [submitted] = bus.publishChatRequest.mock.calls[0][0].files;

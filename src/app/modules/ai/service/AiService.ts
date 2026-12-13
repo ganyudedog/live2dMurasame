@@ -382,12 +382,14 @@ export class AiService {
         updatedAt: Date.now(),
       });
       this.emitTextResponse({ requestId: request.id, text: finalDisplay, status: 'done' });
+      trace.captureReply?.(request.text, finalDisplay);
       // Seal text input; the presentation coordinator still waits for speech
       // or reading completion before releasing text and actions.
       if (isCurrent()) this.emitDialogue({ type: 'completed', conversationId: request.id });
       await consumer.wait();
       if (kind === 'reminder' && submittedSpeech.size && !consumer.summary().completed) throw Error('桌面回复语音未完成');
       trace.end({
+        channel: request.source,
         requestId: request.id,
         responseLength: finalDisplay.length,
         tts: { ...consumer.summary(), sentencesWithoutSpeech,

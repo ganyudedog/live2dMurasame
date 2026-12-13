@@ -1,3 +1,4 @@
+import { callBody } from '../../../../shared/logging/callBody.js';
 import { makeObservable, observable, runInAction } from 'mobx';
 import type { BootstrapContext } from '@app/core/bootstrapContext';
 import type { BoundaryName } from '../../../../shared/logging/boundaryTrace.js';
@@ -46,6 +47,7 @@ type TraceState = {
   status: TraceStatus;
   endedAt?: number;
   events: TraceEvent[];
+  body?: ReturnType<typeof callBody>;
   terminalMessage?: string;
   terminalError?: TracedError;
 };
@@ -308,9 +310,12 @@ export class LogService {
 
   private publishBoundary(trace: TraceState): void {
     const { boundary, endedAt, spanId } = trace;
-    if (!boundary || !spanId || endedAt === undefined) return;
+    // The main process exports the actual command execution.
+    if (!boundary || boundary === 'cli.invoke' || !spanId || endedAt === undefined) return;
     const origin = typeof performance === 'undefined' ? 0 : performance.timeOrigin;
-    this.forwardBoundary?.({
+    const body = trace.body;
+    delete trace.body;
+    this.sendBoundary({
       kind: 'boundary',
       level: 'info',
       traceId: trace.traceId,
@@ -322,10 +327,15 @@ export class LogService {
       failed: trace.status === 'failed',
       events: trace.events.map(({ event, timestamp, data }) => ({ event, at: origin + Math.min(timestamp, endedAt),
         attributes: eventAttributes(event, data),
-      })),
+      })).concat(body ? [{ event: 'call.body', at: origin + endedAt, attributes: body.events[0].attributes }] : []),
       ...(trace.modelBenchmark ? { modelBenchmark: trace.modelBenchmark } : {}),
-      ...boundaryAttributes(trace),
+      attributes: { ...boundaryAttributes(trace).attributes, ...body?.attributes },
     });
+  }
+
+  sendBoundary(payload: Parameters<BoundaryForward>[0]): void {
+    try { this.forwardBoundary?.(payload); }
+    catch { /* Telemetry must not cause a delivered response to be retried. */ }
   }
 
   private trimTraces(): void {
@@ -407,6 +417,21 @@ export class TraceScope {
     this.state = state;
     this.traceId = state.traceId;
     this.spanId = state.spanId;
+  }
+
+  captureReply(input: string, output: string): void {
+    if (this.state.boundary === 'conversation.turn' && this.state.status === 'active') this.state.body = callBody(input, output, 0);
+  }
+
+  recordDeliveredTurn(input: string, output: string, channel: string, startedAt = this.state.startedAt): void {
+    if (!this.spanId || !output.trim()) return;
+    const endedAt = nowMs();
+    const origin = performance.timeOrigin;
+    const body = callBody(input, output, origin + endedAt);
+    this.logService.sendBoundary({ kind: 'boundary', level: 'info', boundary: 'conversation.turn',
+      traceId: this.traceId, spanId: createSpanId(), parentSpanId: this.spanId, startedAt: origin + startedAt,
+      endedAt: origin + endedAt, failed: false, attributes: { channel, ...body.attributes },
+      events: [{ event: 'call.body', at: origin + endedAt, attributes: body.events[0].attributes }] });
   }
 
   captureModelBenchmark(payload: string): void {

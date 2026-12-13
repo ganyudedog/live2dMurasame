@@ -26,7 +26,7 @@ release/client/
 *.njsproj
 *.sln
 *.sw?
-infra/
+/infra/*
 *.tsbuildinfo
 
 # Local trace captures await review before promotion

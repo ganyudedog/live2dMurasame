@@ -64,6 +64,12 @@ describe('conversation.turn', () => {
     expect(traces.map((trace) => trace.status)).toEqual(['completed']);
     expect(forward).toHaveBeenCalledTimes(1);
     const [call] = forward.mock.calls[0];
+    expect(stateBus.publishChatResponse).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'done', displayText: '你好，又见面了',
+    }));
+    expect(call.events.filter(e => e.event === 'call.body')).toEqual([
+      expect.objectContaining({ attributes: { input: 'hello', output: '你好，又见面了' } }),
+    ]);
     expect(call.startedAt).toBe(performance.timeOrigin + traces[0].startedAt);
     expect(call.endedAt).toBe(performance.timeOrigin + traces[0].endedAt!);
     expect(call.events.every(({ at }) => at >= call.startedAt && at <= call.endedAt)).toBe(true);

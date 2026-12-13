@@ -26,6 +26,7 @@ describe('cli.invoke', () => {
     roots.push(root);
     const log = new LogService({ windowKind: 'pet', startedAt: 0, configSnapshot: null } satisfies BootstrapContext);
     const backend = new BackendLogService();
+    backend.onSpan = vi.fn();
     const recorded: Array<{ traceId: string; boundary: string; event: string; scope: string }> = [];
     backend.onLineage = (entry) => { recorded.push(entry); };
     const cli = new CliService(new CallStore(path.join(root, 'calls.json')), undefined, undefined, backend);
@@ -54,6 +55,8 @@ describe('cli.invoke', () => {
     const result = await runSkillLoop({ config: {}, text: '跑一下', requestId: 'job-1', session, log, complete });
 
     const traces = log.readBoundary('cli.invoke');
+    expect(backend.onSpan).toHaveBeenCalledWith(expect.objectContaining({ name: 'cli.invoke',
+      events: [expect.objectContaining({ name: 'call.body', attributes: { input: '{"text":"hi"}', output: '{"ok":true}' } })] }));
     expect(result.context).toContain('jobs.run');
     expect(traces.map((trace) => trace.status)).toEqual(['completed']);
     expect(recorded).toEqual([{

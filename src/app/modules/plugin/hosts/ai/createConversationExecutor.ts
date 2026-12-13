@@ -117,11 +117,13 @@ export const createDefaultConversationExecutor = (
         ...(trace.spanId ? { parent: { traceId: trace.traceId, spanId: trace.spanId } } : {}),
         onReminder: verifiedOwner && executorOptions.onReminder ? reminder => executorOptions.onReminder!(reminder, context, options, request) : undefined,
         deliver: async (id, text, origin) => {
+          const deliveryStarted = performance.now();
           ensureModelPath();
           const receipt = await options.deliverReport?.({ id, requestId: origin.requestId,
             conversationId: origin.sessionScope?.conversationId ?? context.conversationId, text, sender: origin.sender, trace: origin.trace,
             isOwner: origin.sessionScope?.verifiedPrivateOwner, memoryArchive: origin.sessionScope?.memoryArchive });
           if (typeof receipt !== 'object' || !receipt.accepted) throw new Error('父 agent 回复等待渠道接受回执');
+          trace.recordDeliveredTurn?.(request.text, text, options.source, deliveryStarted);
           if (archive && modelPath) await memory.appendConversation({ source: options.source, modelPath, archive: origin.sessionScope?.memoryArchive ?? archive,
             isOwner: origin.sessionScope?.verifiedPrivateOwner,
             requestId: id, conversationId: origin.sessionScope?.conversationId ?? context.conversationId, sender: origin.sender,
@@ -211,6 +213,7 @@ export const createDefaultConversationExecutor = (
         ...(trace.spanId ? { trace: { traceId: trace.traceId, spanId: trace.spanId } } : {}),
       });
       if (!displayText.trim()) trace.record('reply.empty', { source: options.source, requestId: context.requestId });
+      if (context.inboxItem?.kind !== 'task') trace.recordDeliveredTurn?.(request.text, displayText, options.source);
       trace.end({ status: 'done', model, responseLength: displayText.length, speechEnabled });
       if (runtime?.memoryState && !lifetime.signal.aborted) {
         void consolidate(runtime).catch(error => console.warn('memory.consolidation.failed', sanitizeLogDetail(error)));

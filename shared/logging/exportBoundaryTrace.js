@@ -56,7 +56,7 @@ export const exportSpan = (span) => {
         startTime: span.startedAt, attributes: span.attributes, links,
       }, parent);
       for (const event of span.events ?? []) handle.addEvent(event.name, event.attributes, event.at);
-      if (span.status === 'error') handle.setStatus({ code: api.SpanStatusCode.ERROR });
+      handle.setStatus({ code: span.status === 'error' ? api.SpanStatusCode.ERROR : api.SpanStatusCode.OK });
       handle.end(span.endedAt);
     });
   }).catch(() => { /* Optional telemetry must not interrupt a call. */ });

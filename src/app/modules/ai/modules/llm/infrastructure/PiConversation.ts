@@ -1,3 +1,4 @@
+import { callBody } from '../../../../../../../shared/logging/callBody.js';
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, Message, Model } from '@earendil-works/pi-ai';
 import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
@@ -50,6 +51,11 @@ export interface PiTurn {
 
 interface RunResult { text: string; context: string }
 export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope'>;
+
+function channelMetadata({ source, conversationId, channelKey }: CommandScope) {
+  return { source, conversationId, channelKey };
+}
+
 interface ChildRecord { id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
 interface SavedConversation {
   submitted: Record<string, { status: 'submitted' | 'done'; result?: RunResult; body: string }>;
@@ -308,7 +314,7 @@ export class PiConversation {
       } else if (turn.settlement) {
         await this.agent.prompt(turn.settlement);
       } else {
-        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, conversationId: turn.sessionScope?.conversationId ?? this.key, sender: turn.sender, trace: turn.trace, decisions, ...(turn.replyToRequestId && !decisions?.length ? { decisionNote: '引用未匹配到操作。若用户要批准或拒绝，请其引用有效询问或重新发起。' } : {}) })}\n\n${[turn.presenceLine, turn.text].filter(Boolean).join('\n')}` }, ...(turn.images ?? []).map(url => ({
+        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, ...(turn.sessionScope ? channelMetadata(turn.sessionScope) : { conversationId: this.key }), sender: turn.sender, trace: turn.trace, decisions, ...(turn.replyToRequestId && !decisions?.length ? { decisionNote: '引用未匹配到操作。若用户要批准或拒绝，请其引用有效询问或重新发起。' } : {}) })}\n\n${[turn.presenceLine, turn.text].filter(Boolean).join('\n')}` }, ...(turn.images ?? []).map(url => ({
           type: 'image' as const, mimeType: url.slice(5, url.indexOf(';')), data: url.slice(url.indexOf(',') + 1),
         }))];
         await this.agent.prompt({ role: 'user', content, timestamp: Date.now(),
@@ -455,7 +461,8 @@ export class PiConversation {
         if (claim?.cached) throw new Error('子 agent 标识已经执行过');
         claimed = Boolean(journal.claim);
       } finally { await journal.close(); }
-      await child.prompt(task);
+      const channel = origin.sessionScope;
+      await child.prompt(channel ? '[消息元数据] ' + JSON.stringify(channelMetadata(channel)) + '\n\n' + task : task);
       if (this.disposed) return;
       if (child.state.errorMessage) throw new Error(child.state.errorMessage);
       const last = [...child.state.messages].reverse().find(message => message.role === 'assistant') as AssistantMessage | undefined;
@@ -519,23 +526,48 @@ export class PiConversation {
   }
 
   private async trace(origin: PiTurn, name: SpanRecord['name'], id: string, startedAt: number, failed: boolean,
-    attributes: Record<string, string> = {}, session?: CommandSession): Promise<void> {
+    attributes: Record<string, string> = {}, session?: CommandSession, body?: ReturnType<typeof callBody>): Promise<void> {
     if (!origin.trace) return;
     let owned: CommandSession | null | undefined;
     try {
       owned = session ? undefined : await origin.openSession(origin.sessionScope);
       await (session ?? owned)?.recordSpan?.({ ...origin.trace, spanId: id, parentSpanId: origin.trace.spanId, name,
-        startedAt, endedAt: Date.now(), status: failed ? 'error' : 'ok', attributes: { requestId: origin.requestId, ...attributes } });
+        startedAt, endedAt: body?.events[0].at ?? Date.now(), status: failed ? 'error' : 'ok',
+        ...(body ? { events: body.events } : {}), attributes: { requestId: origin.requestId, ...attributes, ...body?.attributes } });
     } catch { /* Export failure does not alter delivery or execution state. */ }
     finally { await owned?.close().catch(() => {}); }
   }
 
   private configuredStream(origin: PiTurn): StreamFn {
-    return (model, context, options) => this.stream(model, context, {
-      ...options, temperature: origin.config.temperature,
-      ...(origin.config.reasoningEffort ? { reasoningEffort: origin.config.reasoningEffort } : {}),
-      signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), AbortSignal.timeout(origin.config.timeoutMs ?? 120000)]),
-    });
+    return async (model, context, options) => {
+      const startedAt = Date.now();
+      const id = spanId();
+      let messages: unknown = context.messages;
+      const finish = (failed: boolean, output: unknown) => {
+        if (origin.trace) void this.trace(origin, 'llm.generation', id, startedAt, failed,
+          { model: model.id, channel: origin.sessionScope?.source ?? 'local' }, undefined, callBody(messages, output, Date.now()));
+      };
+      try {
+        const stream = await this.stream(model, context, {
+          ...options, temperature: origin.config.temperature,
+          ...(origin.config.reasoningEffort ? { reasoningEffort: origin.config.reasoningEffort } : {}),
+          signal: AbortSignal.any([...(options?.signal ? [options.signal] : []), AbortSignal.timeout(origin.config.timeoutMs ?? 120000)]),
+          onPayload: async (payload, target) => {
+            const replacement = await options?.onPayload?.(payload, target);
+            const actual = replacement ?? payload;
+            if (actual && typeof actual === 'object' && 'messages' in actual) messages = actual.messages;
+            return replacement;
+          },
+        });
+        void stream.result().then(reply => finish(reply.stopReason === 'error' || reply.stopReason === 'aborted',
+          reply.errorMessage ?? (reply.content.every(part => part.type === 'text')
+            ? reply.content.map(part => part.text).join('') : reply.content)), error => finish(true, String(error)));
+        return stream;
+      } catch (error) {
+        finish(true, String(error));
+        throw error;
+      }
+    };
   }
 
   dispose(): void {

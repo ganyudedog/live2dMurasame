@@ -41,7 +41,12 @@ function formatReply(messages: string[], reply?: Stage2LLMRequest): string {
     const text = message.trim();
     if (!text.startsWith('{')) {
       const segmenter = new Intl.Segmenter(reply?.displayLang ?? 'zh', { granularity: 'sentence' });
-      return [...segmenter.segment(text)].map(part => ({ display_text: part.segment.trim() })).filter(item => item.display_text);
+      // ICU can attach '[' to the preceding sentence. Keep inline brackets atomic
+      // using closing punctuation of equal UTF-16 length, then slice the original.
+      const boundaries = text.replace(/\[\[[^\][\r\n]+\]\]|\[[^\][\r\n]+\]/g, token => ']'.repeat(token.length));
+      return [...segmenter.segment(boundaries)].map(({ index, segment }) => ({
+        display_text: text.slice(index, index + segment.length).trim(),
+      })).filter(item => item.display_text);
     }
     return stage2LlmReplySchema.parse(JSON.parse(text)).sentences.map(sentence => {
       const action = parseActionIntent(sentence.action_intent);

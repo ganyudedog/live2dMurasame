@@ -54,13 +54,19 @@ it('routes owner setup, member dispatch and ordinary chat through inbox, bound I
     const result = [...messages].reverse().find(item => item.role === 'toolResult');
     if (names.includes('workflow_list')) {
       if (phase === 'chat') return fixtureText('你好');
-      if (!result) return fixtureCall('delegate_skill', phase === 'save' ? { task: '保存工作流' } : { task: '记录反馈', workflow: 'feedback' });
+      if (!result) return fixtureCall('delegate_skill', { reasoningEffort: 'low', ...(phase === 'save'
+        ? { task: '保存工作流' } : { task: '记录反馈', workflow: 'feedback' }) });
       const receipt = JSON.stringify(result.content);
       if (receipt.includes('child saved')) return fixtureText('已保存');
       if (receipt.includes('child appended')) return fixtureText('反馈已记录');
       return fixtureText('处理中');
     }
-    if (phase === 'save') return result ? fixtureText(result.isError ? 'failed' : 'child saved') : fixtureCall('workflow_create', definition);
+    const ticket = JSON.stringify(messages.find(message => message.role === 'user')?.content);
+    expect(ticket).toContain(conversationId);
+    expect(ticket).toContain(source);
+    expect(ticket).toContain('bridge');
+    if (phase === 'save') return result ? fixtureText(result.isError ? 'failed' : 'child saved')
+      : fixtureCall('workflow_create', { ...definition, scope: { channels: ['current'] } });
     expect(names).toEqual(['document_append']);
     return result ? fixtureText(result.isError ? 'failed' : 'child appended') : fixtureCall('document_append', { target: 'fixed', note: '反馈' });
   }));
@@ -77,6 +83,7 @@ it('routes owner setup, member dispatch and ordinary chat through inbox, bound I
       if (id === 'save') {
         expect(calls.some(call => call.command === 'workflow.create')).toBe(true);
         expect(new WorkflowDirectory(root).load('feedback', { source, conversationId, owner: 'member', local: false })).toEqual(definition);
+        expect(() => directory.load('feedback', { source, conversationId: 'qq:group:456', owner: 'member', local: false })).toThrow('未授权');
         expect(write).not.toHaveBeenCalled();
       } else if (id === 'collect') {
         expect(calls).toEqual(expect.arrayContaining([expect.objectContaining({ command: 'document.append', workflow: 'feedback' })]));
@@ -86,6 +93,17 @@ it('routes owner setup, member dispatch and ordinary chat through inbox, bound I
         expect(response).toHaveBeenCalledWith(expect.objectContaining({ requestId: id, text: reply, status: 'done' }));
       }
     }
+    const member = { source, conversationId, owner: 'member', local: false };
+    const owner = { ...member, owner: 'owner', verifiedPrivateOwner: true };
+    const save = (command: string, channels: string[]) => ({ command, invocationId: crypto.randomUUID(), issuedAt: Date.now(),
+      args: { ...definition, scope: { channels } } });
+    await expect(cli.invoke(save('workflow.create', ['current']), member)).rejects.toThrow('Command unavailable');
+    await expect(cli.invoke(save('workflow.update', ['current']), { ...owner, conversationId: '*' })).rejects.toThrow('当前会话标识无效');
+    const other = 'qq:group:456';
+    await expect(cli.invoke(save('workflow.update', ['current', other]), owner)).resolves.toMatchObject({
+      scope: { channels: [conversationId, other] },
+    });
+    expect(directory.load('feedback', { ...member, conversationId: other }).scope.channels).toEqual([conversationId, other]);
   } finally {
     scheduler.dispose();
     release();

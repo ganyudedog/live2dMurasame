@@ -298,8 +298,10 @@ export class LlmService {
         ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
         onReminder: options.reminderChannel?.onReminder,
         deliver: async (id, text, _origin, presentation) => {
+          const deliveryStarted = performance.now();
           if (!this.feedback) throw new Error('桌面父 agent 回复出口尚未就绪');
           await this.feedback(id, presentation.sentences);
+          options.trace.recordDeliveredTurn?.(userText, text, 'local', deliveryStarted);
           await this.memory.persistConversation(memoryRuntime, '任务结算', text, options.trace,
             { requestId: id, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
         },

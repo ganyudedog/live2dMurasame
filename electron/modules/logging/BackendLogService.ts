@@ -60,7 +60,9 @@ export class BackendLogService {
         this.lineage(payload.traceId, payload.boundary, item.event, 'renderer');
         if (typeof item.at === 'number' && Number.isFinite(item.at)) {
           const data = item.attributes;
-          const attributes = eventAttributes(item.event, data);
+          const attributes = item.event === 'call.body' && payload.boundary === 'conversation.turn' && isRecord(data)
+            && typeof data.input === 'string' && typeof data.output === 'string'
+            ? { input: data.input, output: data.output } : eventAttributes(item.event, data);
           events.push({ event: item.event, at: item.at, ...(attributes ? { attributes } : {}) });
         }
       }

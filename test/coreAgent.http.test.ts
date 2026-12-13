@@ -45,6 +45,19 @@ const session = (catalog = definitions): CommandSession => ({
 });
 
 describe('Pi core HTTP tool calls and parent replies', () => {
+  it('keeps bracketed text intact across streaming chunks and sentence boundaries', async () => {
+    const http = await endpoint((_body, res) => {
+      send(res, '第一句。往后有正经的再唤本座。[');
+      send(res, '得意]');
+    });
+    const conversation = new PiConversation(crypto.randomUUID());
+    try {
+      const result = await runCoreAgent({ conversation, config: http.config, text: '你好', requestId: 'brackets',
+        openSession: async () => session(), deliver: vi.fn() });
+      expect(parseStage2Reply(result.rawText).display_text).toBe('第一句。\n往后有正经的再唤本座。[得意]');
+    } finally { conversation.dispose(); }
+  });
+
   it('segments plain text locally without another request', async () => {
     const delta = vi.fn();
     const http = await endpoint((body, res) => {
@@ -61,8 +74,15 @@ describe('Pi core HTTP tool calls and parent replies', () => {
       send(res, '，第二段。');
     });
     const conversation = new PiConversation(crypto.randomUUID());
+    const recordSpan = vi.fn<NonNullable<CommandSession['recordSpan']>>(async () => {});
+    const parent = { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16) };
     const result = await runCoreAgent({ conversation, config: http.config, text: '你好', requestId: 'plain',
-      openSession: async () => session(), deliver: vi.fn(), reply: { userText: '你好', systemPrompt: '当前群聊场景', speechEnabled: false, onStreamDelta: delta } });
+      parent, openSession: async () => ({ ...session(), recordSpan }), deliver: vi.fn(), reply: { userText: '你好', systemPrompt: '当前群聊场景', speechEnabled: false, onStreamDelta: delta } });
+    const generations = recordSpan.mock.calls.map(([span]) => span).filter(span => span.name === 'llm.generation');
+    expect(generations).toHaveLength(1);
+    expect(generations[0].parentSpanId).toBe(parent.spanId);
+    expect(generations[0].events?.[0].attributes?.output).toBe('第一段，第二段。');
+    expect(JSON.parse(String(generations[0].events?.[0].attributes?.input))).toEqual(http.bodies[0].messages);
     expect(parseStage2Reply(result.rawText).display_text).toBe('第一段，第二段。');
     expect(delta).toHaveBeenCalledOnce();
     expect(http.errors).toEqual([]);
@@ -148,6 +168,7 @@ describe('Pi core HTTP tool calls and parent replies', () => {
 
   it('keeps the GitHub architecture request opaque and leaves search selection to the child', async () => {
     const task = '查 GitHub 上 pi 的架构';
+    const sessionScope = { source: 'plugin:example', channelKey: 'bridge', conversationId: 'qq:group:123', verifiedPrivateOwner: true };
     const release = deferred();
     const commands = session([{ ...definitions[0], description: '仅子 agent 可见的搜索能力' }, ...definitions.slice(1)]);
     let delegated = false; let searched = false;
@@ -172,13 +193,21 @@ describe('Pi core HTTP tool calls and parent replies', () => {
     const conversation = new PiConversation(crypto.randomUUID());
     const deliver = vi.fn(async () => {});
     try {
-      const result = await runCoreAgent({ conversation, config: http.config, text: task, requestId: 'opaque-task', openSession: async () => commands, deliver,
+      const result = await runCoreAgent({ conversation, config: http.config, text: task, requestId: 'opaque-task', sessionScope, openSession: async () => commands, deliver,
         reply: { userText: task, speechEnabled: false } });
       expect(result.rawText).toContain('正在处理');
       expect(deliver).not.toHaveBeenCalled();
       release.resolve();
       await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.any(String), '这次没有查到，办不到。', expect.anything(), expect.anything()));
       expect(commands.invoke).toHaveBeenCalledWith(expect.objectContaining({ command: 'web.search', args: { query: task } }));
+      const child = http.bodies.find(body => body.tools?.some(tool => tool.function.name === 'web_search'))!;
+      for (const body of [http.bodies[0], child]) {
+        const user = body.messages.find(message => message.role === 'user' && JSON.stringify(message.content).includes(task));
+        const content = Array.isArray(user?.content) ? user.content[0].text : user?.content;
+        const metadata = JSON.parse(String(content).split('\n')[0].replace('[消息元数据] ', ''));
+        expect(metadata).toMatchObject({ conversationId: 'qq:group:123', source: 'plugin:example', channelKey: 'bridge' });
+        expect(metadata).not.toHaveProperty('verifiedPrivateOwner');
+      }
       expect(http.errors).toEqual([]);
     } finally { release.resolve(); conversation.dispose(); }
   });

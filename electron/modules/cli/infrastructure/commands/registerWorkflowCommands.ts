@@ -139,8 +139,16 @@ export function registerWorkflowCommands(cli: CliService, directory: WorkflowDir
   for (const action of ['create', 'update']) {
     cli.register('workflow.' + action, {
       ...management, schema: workflow, parameters: z.toJSONSchema(workflow, { io: 'input' }),
-      description: (action === 'create' ? '新建' : '整份替换') + '成员工作流。scope.channels 填精确 conversationId，主人明确要求所有已授权渠道时填 ["*"]。将任务需要的检索、读取和写入命令及各自约束一起列出。body 是子 agent 的工作说明。',
-      execute: input => save(input, action === 'update'),
+      description: (action === 'create' ? '新建' : '整份替换') + '成员工作流。scope.channels 当前会话或本群填 ["current"]，由主进程绑定，无需查找群号。其他会话必须明确指定精确 conversationId；仅当主人明确要求所有已授权渠道时填 ["*"]。将任务需要的检索、读取和写入命令及各自约束一起列出。body 是子 agent 的工作说明。',
+      execute: (input, context) => {
+        const channels = input.scope.channels.map(channel => {
+          if (channel !== 'current') return channel;
+          const id = context.conversationId;
+          if (!id?.trim() || id !== id.trim() || id === '*' || id === 'current') throw Error('当前会话标识无效，请明确指定 conversationId');
+          return id;
+        });
+        return save({ ...input, scope: { channels: [...new Set(channels)] } }, action === 'update');
+      },
     });
   }
   cli.register('workflow.import', {

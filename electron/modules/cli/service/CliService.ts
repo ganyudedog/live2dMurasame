@@ -1,3 +1,4 @@
+import { callBody } from '../../../../shared/logging/callBody.js';
 import { isOwner } from './commandTypes.js';
 import type { WorkflowDirectory } from '../infrastructure/commands/registerWorkflowCommands.js';
 import type { PluginCliGrantStore } from './PluginCliGrantStore.js';
@@ -135,11 +136,14 @@ export class CliService {
     const span = z.object({
       traceId: z.string().regex(/^[0-9a-f]{32}$/), spanId: z.string().regex(/^[0-9a-f]{16}$/),
       parentSpanId: z.string().regex(/^[0-9a-f]{16}$/),
-      name: z.enum(['agent.parent', 'agent.child', 'agent.tool']),
+      name: z.enum(['agent.parent', 'agent.child', 'agent.tool', 'llm.generation']),
       startedAt: z.number().finite(), endedAt: z.number().finite(), status: z.enum(['ok', 'error']),
       attributes: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+      events: z.array(z.object({ name: z.literal('call.body'), at: z.number().finite(),
+        attributes: z.object({ input: z.string(), output: z.string() }) })).length(1).optional(),
     }).strict().parse(input);
     if (span.endedAt < span.startedAt) throw new Error('Invalid span interval');
+    if (span.name !== 'llm.generation') delete span.events;
     this.log?.recordSpan?.(span);
   }
 
@@ -354,12 +358,14 @@ export class CliService {
       workflow: request.workflow,
       ...(parent && spanId ? { trace: { traceId: parent.traceId, spanId: pluginSpanId ?? spanId } } : {}),
     };
-    const finishSpan = (status: 'ok' | 'error') => {
+    const finishSpan = (status: 'ok' | 'error', output: unknown) => {
       if (!parent || !spanId) return;
+      const endedAt = Date.now();
+      const body = callBody(request.args, output, endedAt);
       this.log?.recordSpan?.({
         traceId: parent.traceId, spanId, parentSpanId: parent.spanId, name: 'cli.invoke',
-        startedAt, endedAt: Date.now(), status,
-        attributes: { command: request.command, ...(pluginId ? { pluginId } : {}) },
+        startedAt, endedAt, status, events: body.events,
+        attributes: { ...body.attributes, channel: context.source, command: request.command, ...(pluginId ? { pluginId } : {}) },
       });
       if (pluginSpanId && pluginId) this.log?.recordSpan?.({
         traceId: parent.traceId, spanId: pluginSpanId, parentSpanId: spanId, name: 'plugin.command',
@@ -378,7 +384,7 @@ export class CliService {
       this.store.save();
       if (request.requestId) this.conversations?.operation(context, request.requestId,
         { ...operation, status: 'succeeded', result: operationText(result) }, [journalArgs, result]);
-      finishSpan('ok');
+      finishSpan('ok', result);
       return structuredClone(result);
     }, (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -386,7 +392,7 @@ export class CliService {
       this.store.save();
       if (request.requestId) this.conversations?.operation(context, request.requestId,
         { ...operation, status: 'failed', result: operationText({ error: message }) });
-      finishSpan('error');
+      finishSpan('error', message);
       throw error;
     }).finally(() => { this.pending.delete(key); });
     this.pending.set(key, run);

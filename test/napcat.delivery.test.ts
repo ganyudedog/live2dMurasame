@@ -140,6 +140,22 @@ function modelTools() {
     return fixtureText(JSON.parse(result.rawText).sentences.map((sentence: { display_text: string }) => sentence.display_text).join('\n'));
   });
 }
+it('sends a sticker following sentence punctuation as an image, without leaking the label', async () => {
+  const { client, socket, storage } = await setup();
+  try {
+    const url = 'https://example.test/proud.png';
+    await storage.set('stickerLabel', { '10001': { '0123456789abcdef': { description: '得意', url } } });
+    complete.mockResolvedValueOnce(fixtureText('往后有正经的再唤本座。[得意]'));
+    socket.receive(group('AI, 你好'));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    expect(socket.sent[0].params.message).toEqual([
+      { type: 'text', data: { text: '往后有正经的再唤本座。' } },
+      { type: 'image', data: { file: url } },
+    ]);
+    socket.ack(0, 'ok');
+  } finally { client.dispose(); }
+});
+
 it('exports a single admitted QQ turn and sibling command and receipt spans', async () => {
   modelTools();
   const { client, socket, spans, submissions } = await setup();
@@ -166,7 +182,14 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
     expect(spans.find((s) => s.name === 'agent.tool')).toMatchObject(parent);
     socket.receive({ status: 'ok', echo: 'different' });
     await tick();
-    expect(spans).toHaveLength(4);
+    const generations = spans.filter(s => s.name === 'llm.generation');
+    expect(generations).toHaveLength(2);
+    expect(generations[1].events?.[0].attributes?.output).toBe('收到');
+    expect(spans.filter(s => s.name === 'conversation.turn')).toMatchObject([{
+      ...parent, events: [{ name: 'call.body', attributes: { input: submissions[0].text, output: '收到' } }],
+    }]);
+    expect(spans.filter(s => s.events?.some(e => e.name === 'call.body'))).toHaveLength(3);
+    expect(spans).toHaveLength(7);
     socket.ack(0, 'ok');
     await tick();
     expect(spans.at(-1)).toMatchObject({
@@ -178,10 +201,24 @@ it('exports a single admitted QQ turn and sibling command and receipt spans', as
     socket.receive(group('AI, 查询配置'));
     await tick();
     expect(submissions).toHaveLength(1);
-    expect(spans).toHaveLength(5);
+    expect(spans).toHaveLength(8);
   } finally {
     client.dispose();
   }
+});
+it('does not change or repeat the QQ reply when the telemetry handoff fails', async () => {
+  modelTools();
+  const { client, log, socket, submissions } = await setup();
+  try {
+    log.forwardBoundary = () => { throw Error('collector offline'); };
+    socket.receive(group('AI, 查询配置'));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    expect(socket.sent[0]).toMatchObject({ params: { message: [{ type: 'text', data: { text: '收到' } }] } });
+    socket.ack(0, 'ok');
+    await tick();
+    expect(submissions).toHaveLength(1);
+    expect(socket.sent).toHaveLength(1);
+  } finally { await client.dispose(); }
 });
 it('maps a quoted QQ receipt to its archived request even when get_msg fails', async () => {
   const { client, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {

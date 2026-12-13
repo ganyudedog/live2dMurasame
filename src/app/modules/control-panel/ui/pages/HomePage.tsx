@@ -1,6 +1,6 @@
 import type { ChatRequest } from '@app/shared/state-bus/sharedStateTypes';
-import { AttachImageButton, ImageAttachmentTray } from '@app/shared/images/ChatImageControls';
-import { useChatImages } from '@app/shared/images/useChatImages.ts';
+import { AttachFileButton, AttachmentTray } from '@app/shared/attachments/ChatAttachmentControls';
+import { useChatAttachments } from '@app/shared/attachments/useChatAttachments';
 import { ArrowLeftRight, Boxes, Camera, CameraOff, Eraser, Heart, Scaling } from 'lucide-react';
 import ChatPanel from '../components/common/chatPanel/ChatPanel';
 import { Page } from '../components/common/basic/Page';
@@ -73,7 +73,7 @@ export default function HomePage({
   onChatReasoningEffortChange: (effort: PetReasoningEffort | '') => void;
   onChatModelChange: (modelId: string) => void;
 }) {
-  const attachments = useChatImages();
+  const attachments = useChatAttachments();
   const scaleControl = useScaleControl({ scale, onPreview: onScalePreview, onPersist: onScalePersist });
   const relationship = useModelRelationship(model.path || null);
   // 思考深度只在当前模型确实有档位时出现；空集不是“默认值”，而是接口不接受该参数。
@@ -127,7 +127,7 @@ export default function HomePage({
         messages={chatMessages}
         draft={chatDraft}
         busy={chatSending || attachments.reading}
-        hasAttachments={attachments.count > 0 || attachments.documents.length > 0}
+        hasAttachments={attachments.hasAttachments}
         error={chatError}
         onDraftChange={onChatDraftChange}
         onSubmit={() => { void attachments.submit(onChatSubmit); }}
@@ -149,7 +149,7 @@ export default function HomePage({
           onChange: (value) => onChatReasoningEffortChange(value as PetReasoningEffort),
         } : undefined}
         attachmentPreview={<>
-          <ImageAttachmentTray images={attachments} className="px-3.5 pt-3" />
+          <AttachmentTray attachments={attachments} className="px-3.5 pt-3" />
         </>}
         inputProps={{ onPaste: attachments.onPaste }}
         dropZone={{ active: attachments.dragging, handlers: attachments.dropProps }}
@@ -161,8 +161,8 @@ export default function HomePage({
           </Button>
         }
         inputActions={<>
-          <AttachImageButton images={attachments} />
-          <AttachImageButton images={attachments} documents />
+          <AttachFileButton attachments={attachments} />
+          <AttachFileButton attachments={attachments} documents />
           <button type="button" aria-label="摄像头" aria-pressed={presenceEnabled}
             onClick={() => onTogglePresence(!presenceEnabled)}
             className={`flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[11px] transition-colors

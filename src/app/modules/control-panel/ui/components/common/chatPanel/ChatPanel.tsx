@@ -4,7 +4,7 @@ import { ArrowUp, AudioLines, Check, ChevronUp, LoaderCircle, MessageSquare, Mic
 import type { ActionCategory } from '../../../../../../../../shared/live2d/actionCatalog.js';
 import { cn } from '../basic/cn.js';
 import { MarkdownText } from '../markdown/MarkdownText.js';
-import { ImageDropOverlay } from '@app/shared/images/ChatImageControls';
+import { AttachmentDropOverlay } from '@app/shared/attachments/ChatAttachmentControls';
 import { MessageImages } from './ChatImages';
 import { isImagePlaceholderText, type ChatImageSource } from './chatImageSource';
 
@@ -392,7 +392,7 @@ export default function ChatPanel<T extends ChatMessageView>({ title, descriptio
     {/* 消息区与输入区共用同一张卡片，与页面底色区分。 */}
     <div className={cn('relative flex min-h-0 flex-col overflow-hidden rounded-xl bg-card shadow-card',
       fill ? 'flex-1' : heightClassName)}>
-      <ImageDropOverlay active={Boolean(dropZone?.active)} />
+      <AttachmentDropOverlay active={Boolean(dropZone?.active)} />
       <div ref={listRef} role="log" aria-label={title} aria-live="polite"
         onScroll={(event) => {
           const list = event.currentTarget;

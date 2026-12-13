@@ -15,8 +15,8 @@ import type { Observability } from '../../../../shared/logging/spanContext.js';
  * - requestId: tool-workflow id for claim/finish. It is not an invocation and not a task.
  *   A command executed inside a workflow stores that requestId; otherwise it falls back to invocationId.
  */
-/** `management` 不进入 agent loop。其余技能由目录决定，外部注册可以新增。 */
-export type CommandSkill = string;
+/** Legacy registration hint, never used to populate runtime mounts. */
+export type CommandSkill = string | readonly string[];
 
 export interface CommandContext {
   onClose?: (cleanup: () => Promise<void>) => void;
@@ -46,7 +46,7 @@ export interface CommandCatalogEntry {
   name: string;
   audience: 'core' | 'skill' | 'all';
   description: string;
-  skill: CommandSkill;
+  skill: string[];
   parameters: Record<string, unknown>;
   /** 该技能的操作说明。agent loop 加载技能时读这里。 */
   instructions?: string;
@@ -71,7 +71,7 @@ export interface CliCommand<TArgs> {
   audience?: 'core' | 'skill' | 'all';
   schema: { parse: (input: unknown) => TArgs };
   description: string;
-  skill: CommandSkill;
+  skill?: CommandSkill;
   /** 随技能一起交给 agent loop。同一技能的多条说明会合并。 */
   instructions?: string;
   /** 不写入工具会话操作记录的参数名。参数仍会传给命令执行函数。 */

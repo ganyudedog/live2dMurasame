@@ -1,5 +1,7 @@
+import { registerSkillCommands } from './infrastructure/commands/registerSkillCommands.js';
 import { MessageDecisions } from './service/MessageDecisions.js';
-import { WorkflowDirectory, registerWorkflowCommands } from './infrastructure/commands/registerWorkflowCommands.js';
+import { registerWorkflowCommands } from './infrastructure/commands/registerWorkflowCommands.js';
+import { SkillDirectory } from './infrastructure/SkillDirectory.js';
 import { PiFileAccess } from './infrastructure/PiFileAccess.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -20,6 +22,7 @@ export interface CliModuleDependencies extends ModelCommandDependencies {
   directory: string;
   /** Electron userData，所有文件和 PowerShell 操作都必须排除。 */
   protectedRoot: string;
+  onEditorChanged?: () => void;
   log: Pick<BackendLogService, 'lineage'>;
 }
 
@@ -37,7 +40,7 @@ const existingDirectories = (paths: string[]): string[] => {
 const shellReadRootsOf = (settings: unknown): unknown =>
   settings && typeof settings === 'object' ? (settings as { shellReadRoots?: unknown }).shellReadRoots : undefined;
 
-export const createCliModule = ({ directory, protectedRoot, log, ...dependencies }: CliModuleDependencies) => {
+export const createCliModule = ({ directory, protectedRoot, log, onEditorChanged, ...dependencies }: CliModuleDependencies) => {
   const store = new CallStore(path.join(directory, 'tasks.json'));
   const environment = dependencies.live2dEnvironmentService;
   const grants = new PluginCliGrants(environment);
@@ -56,13 +59,14 @@ export const createCliModule = ({ directory, protectedRoot, log, ...dependencies
     return { roots, denied: [...denied] };
   };
   const conversations = new ToolConversationService(new JsonToolConversationRepository(path.join(directory, 'conversations')));
-  const workflows = new WorkflowDirectory(protectedRoot);
+  const skillDirectory = new SkillDirectory(protectedRoot, onEditorChanged);
   const decisions = new MessageDecisions(store);
-  const cli = new CliService(store, grants, conversations, log, workflows, decisions.capture);
-  registerWorkflowCommands(cli, workflows, new PiFileAccess(shellAccess));
+  const cli = new CliService(store, grants, conversations, log, skillDirectory, decisions.capture, onEditorChanged);
+  registerWorkflowCommands(cli, skillDirectory, new PiFileAccess(shellAccess));
+  registerSkillCommands(cli, skillDirectory);
   registerPiTools(cli, shellAccess);
   registerFileRead(cli, shellAccess);
   registerConfigCommands(cli, dependencies);
   registerCoreQueryCommands(cli, dependencies, conversations, decisions);
-  return { cli, decisions, workflows, dispose: () => store.collect() };
+  return { cli, decisions, skillDirectory, dispose: () => store.collect() };
 };

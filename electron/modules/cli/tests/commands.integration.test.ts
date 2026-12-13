@@ -162,8 +162,8 @@ describe('CLI dispatch, persistence and host policy', () => {
       schema: z.object({ text: z.string().min(1).max(200) }).strict(),
       execute,
     });
-    const listed = await runtime.cli.invoke(request('commands.list'), context) as Array<{ name: string; skill: string; instructions?: string }>;
-    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: 'notes', instructions: '先确认内容再写入。' });
+    const listed = await runtime.cli.invoke(request('commands.list'), context) as Array<{ name: string; skill: string[]; instructions?: string }>;
+    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: [], instructions: '先确认内容再写入。' });
     expect(await runtime.cli.invoke(request('notes.add', { text: 'hello' }), context)).toEqual({ saved: 'hello' });
     expect(execute).toHaveBeenCalledOnce();
     expect(() => runtime.cli.registerExternal('plugin.other', 'notes.add', {
@@ -319,9 +319,9 @@ describe('CLI dispatch, persistence and host policy', () => {
   });
 
   it('keeps drafts editable and exposes only complete saved skills to the runtime', async () => {
-    const { runtime: { cli, workflows } } = await setup();
+    const { runtime: { cli, skillDirectory } } = await setup();
     const { editWorkflow } = await import('../../../interface/ipc/workflowEditor.js');
-    const edit = (action: string, input = {}) => editWorkflow(workflows, cli, { action, ...input });
+    const edit = (action: string, input = {}) => editWorkflow(skillDirectory, cli, { action, ...input });
     const key = 'collect';
     const draft = '收集反馈';
     const source = '---\nname: collect\ndescription: Collect\nscope: {channels: ["*"]}\ncommands: [jobs.run]\n---\n收集反馈';

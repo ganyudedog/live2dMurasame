@@ -26,7 +26,7 @@ export interface CommandDefinition {
   name: string;
   audience?: 'core' | 'skill' | 'all';
   description: string;
-  skill: string;
+  skill: string[];
   parameters: Record<string, unknown>;
   instructions?: string;
   /** 不写入工具会话操作记录的参数名。参数仍会传给命令执行函数。 */

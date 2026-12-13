@@ -1,6 +1,8 @@
+import { readFlows, type Flow } from '../infrastructure/commands/registerSkillCommands.js';
 import { callBody } from '../../../../shared/logging/callBody.js';
 import { isOwner } from './commandTypes.js';
-import type { WorkflowDirectory } from '../infrastructure/commands/registerWorkflowCommands.js';
+import { loadWorkflow } from '../infrastructure/commands/registerWorkflowCommands.js';
+import type { SkillDirectory } from '../infrastructure/SkillDirectory.js';
 import type { PluginCliGrantStore } from './PluginCliGrantStore.js';
 import type { ToolConversationService } from './ToolConversationService.js';
 import { operationText } from '../domain/toolConversation.js';
@@ -13,7 +15,7 @@ import type { MessageDecisions } from './MessageDecisions.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { CallStore } from '../infrastructure/CallStore.js';
-import type { CliCommand, CommandCatalogEntry, CommandContext, CommandSkill } from './commandTypes.js';
+import type { CliCommand, CommandCatalogEntry, CommandContext } from './commandTypes.js';
 
 const envelope = z.object({
   invocationId: z.string().min(1).max(240),
@@ -34,7 +36,7 @@ interface StoredCommand {
   audience: CommandCatalogEntry['audience'];
   schema: { parse: (input: unknown) => unknown };
   description: string;
-  skill: CommandSkill;
+  skill: string[];
   instructions?: string;
   omitFromEpisode?: boolean;
   journalExcludedArgs?: readonly string[];
@@ -65,29 +67,47 @@ const jsonSchemaOf = (schema: { parse: (input: unknown) => unknown }): Record<st
  */
 const REMOTE_DISABLED = 'Remote command capability is not enabled for this plugin source';
 const COMMAND_NAME = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/;
-const COMMAND_SKILL = /^[a-z][a-z0-9-]{0,32}$/;
 const COMMAND_OWNER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,80}$/;
 
 export class CliService {
   private readonly commands = new Map<string, StoredCommand>();
+  private flows: Flow[] = [];
+  private readonly loaded = new Map<string, Set<string>>();
   private readonly owners = new Map<string, string>();
   private readonly pending = new Map<string, Promise<unknown>>();
 
   private readonly captureDecision?: MessageDecisions['capture'];
-  private readonly workflows?: WorkflowDirectory;
+  private readonly skillDirectory?: SkillDirectory;
+  private readonly onCommandsChanged?: () => void;
   private readonly grants?: PluginCliGrantStore;
   private readonly store: CallStore;
   private readonly conversations?: ToolConversationService;
   private readonly log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>;
 
-  constructor(store: CallStore, grants?: PluginCliGrantStore, conversations?: ToolConversationService, log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>, workflows?: WorkflowDirectory,
-    captureDecision?: MessageDecisions['capture']) {
+  constructor(store: CallStore, grants?: PluginCliGrantStore, conversations?: ToolConversationService, log?: Pick<BackendLogService, 'lineage'> & Partial<Pick<BackendLogService, 'recordSpan'>>, skillDirectory?: SkillDirectory,
+    captureDecision?: MessageDecisions['capture'], onCommandsChanged?: () => void) {
+    this.onCommandsChanged = onCommandsChanged;
     this.captureDecision = captureDecision;
     this.store = store;
-    this.workflows = workflows;
+    this.skillDirectory = skillDirectory;
     this.grants = grants;
     this.conversations = conversations;
     this.log = log;
+    this.reloadSkills();
+  }
+
+  private mounts(command: string) {
+    if (command === 'files.read') return [];
+    return this.flows.filter(flow => flow.mount.some(item => item.command === command)).map(flow => flow.name);
+  }
+
+  reloadSkills() {
+    this.flows = this.skillDirectory ? readFlows(this.skillDirectory) : [];
+    for (const [name, definition] of this.commands) definition.skill = this.mounts(name);
+  }
+
+  missingMounts(mount: Flow['mount']) {
+    return mount.filter(item => item.command === 'files.read' || !this.commands.has(item.command)).map(item => item.command);
   }
 
   register<TArgs>(name: string, definition: CliCommand<TArgs>): void {
@@ -100,7 +120,7 @@ export class CliService {
       executionMode: definition.executionMode,
       schema: definition.schema,
       description: definition.description,
-      skill: definition.skill,
+      skill: this.mounts(name),
       ...(instructions ? { instructions } : {}),
       ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
       ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: [...definition.journalExcludedArgs] } : {}),
@@ -119,16 +139,18 @@ export class CliService {
   registerExternal<TArgs extends Record<string, unknown>>(owner: string, name: string, definition: CliCommand<TArgs>): () => void {
     if (!COMMAND_OWNER.test(owner)) throw new Error('Invalid command owner');
     if (!COMMAND_NAME.test(name) || name.length > 100 || name === 'commands.list') throw new Error('Invalid command name');
-    if (!COMMAND_SKILL.test(definition.skill)) throw new Error('Invalid command skill');
+
     if (this.commands.has(name)) throw new Error(`Duplicate command: ${name}`);
     this.owners.set(name, owner);
     this.register(name, definition);
+    this.onCommandsChanged?.();
     let removed = false;
     return () => {
       if (removed || this.owners.get(name) !== owner) return;
       removed = true;
       this.owners.delete(name);
       this.commands.delete(name);
+      this.onCommandsChanged?.();
     };
   }
 
@@ -181,6 +203,7 @@ export class CliService {
     if (!record) throw new Error('Workflow is not reserved');
     record.state = 'done';
     record.result = result;
+    if (record.kind === 'child') this.loaded.delete(this.store.workflowKey(context, requestId));
     this.store.save();
     this.conversations?.finish(context, String(requestId), loopError);
   }
@@ -198,14 +221,19 @@ export class CliService {
     return context.local || (context.verifiedPrivateOwner === true && this.isAvailable(context));
   }
 
+  mountCapabilities() {
+    return [...this.commands].filter(([name]) => name !== 'files.read')
+      .map(([name, definition]) => ({ name, description: definition.description, audience: definition.audience }));
+  }
+
   workflowCapabilities() {
     return [...this.commands].filter(([name, definition]) => this.workflowEligible(name, definition))
-      .map(([name, definition]) => ({ name, description: definition.description, requires: definition.requires,
+      .map(([name, definition]) => ({ name, description: definition.description, skill: [...definition.skill], requires: definition.requires,
         parameters: definition.toJsonSchema().properties }));
   }
 
   private workflowEligible(name: string, definition: StoredCommand) {
-    return !definition.localOnly && definition.audience !== 'core' && definition.skill !== 'management'
+    return !definition.localOnly && definition.audience !== 'core' && !name.startsWith('skill.')
       && !name.startsWith('workflow.') && !name.startsWith('pi.') && name !== 'files.read';
   }
 
@@ -230,7 +258,7 @@ export class CliService {
   private access(context: CommandContext, workflowName?: string) {
     const granted = this.isAvailable(context);
     if (workflowName && !granted) throw Error(REMOTE_DISABLED);
-    const workflow = workflowName ? this.workflows?.load(workflowName, context) : undefined;
+    const workflow = workflowName && this.skillDirectory ? loadWorkflow(this.skillDirectory, workflowName, context) : undefined;
     if (workflowName && !workflow) throw Error('工作流不可用');
     if (workflow) this.validateWorkflow(workflow);
 
@@ -243,7 +271,7 @@ export class CliService {
       if (definition.audience !== 'core' && !granted) return REMOTE_DISABLED;
       if (name.startsWith('pi.') && !(granted && owner)) return 'Command unavailable';
       if (workflow) {
-        if (definition.audience === 'core' || definition.skill === 'management') return 'Command unavailable';
+        if (definition.audience === 'core' || name.startsWith('skill.')) return 'Command unavailable';
         if (!workflow.commands.includes(name)) return '工作流未授权此命令';
       } else if (!owner && definition.audience !== 'core') {
         return 'Command unavailable outside an authorized workflow';
@@ -263,7 +291,7 @@ export class CliService {
         audience: definition.audience,
         executionMode: definition.executionMode,
         description: definition.description,
-        skill: definition.skill,
+        skill: [...definition.skill],
         parameters: definition.toJsonSchema(),
         ...(definition.instructions ? { instructions: definition.instructions } : {}),
         ...(definition.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
@@ -313,33 +341,61 @@ export class CliService {
     }
     return this.invokeOnce(request, context, definition, args);
   }
+  private invocationKey(context: CommandContext, invocationId: string) {
+    const keys = commandSourceIdentities(context.source).map(source => {
+      const boundOwner = JSON.stringify([context.source, context.conversationId, context.senderId ?? '']);
+      const owner = context.owner === boundOwner ? JSON.stringify([source, context.conversationId, context.senderId ?? '']) : context.owner;
+      return createHash('sha256').update(JSON.stringify([owner, source, context.conversationId, context.senderId ?? '', invocationId])).digest('hex');
+    });
+    return keys.find(candidate => this.store.data.calls[candidate]) ?? keys[0];
+  }
 
   private invokeOnce(request: z.infer<typeof envelope>, context: CommandContext, definition: StoredCommand, args: unknown) {
+    const hash = createHash('sha256').update(JSON.stringify(canonical(request.workflow ? [request.command, args, request.workflow] : [request.command, args]))).digest('hex');
+    const ticket = definition.skill.length && request.requestId ? this.store.workflowKey(context, request.requestId) : undefined;
+    const claim = ticket ? this.store.data.calls[ticket] : undefined;
+    if (definition.skill.length && (claim?.kind !== 'child' || claim.state !== 'reserved')) {
+      return { executed: false, error: '缺少有效的派工单编号 requestId' };
+    }
+    const rawKey = this.invocationKey(context, request.invocationId);
+    const prior = this.store.data.calls[rawKey];
+    if (prior?.state === 'not-executed') {
+      if (prior.hash !== hash || prior.requestId !== request.requestId) throw Error('Invocation conflict: parameters changed');
+      return structuredClone(prior.result);
+    }
     const origin = request.originRequestId ?? request.requestId;
     if (origin && definition.requestKey && isRecord(args)) {
       const target = definition.requestKey(args);
       request.invocationId = 'once:' + createHash('sha256').update(JSON.stringify([request.command, origin, target])).digest('hex');
     }
-    const keys = commandSourceIdentities(context.source).map(source => {
-      const boundOwner = JSON.stringify([context.source, context.conversationId, context.senderId ?? '']);
-      const owner = context.owner === boundOwner ? JSON.stringify([source, context.conversationId, context.senderId ?? '']) : context.owner;
-      return createHash('sha256').update(JSON.stringify([owner, source, context.conversationId, context.senderId ?? '', request.invocationId])).digest('hex');
-    });
-    const key = keys.find(candidate => this.store.data.calls[candidate]) ?? keys[0];
+    const key = this.invocationKey(context, request.invocationId);
     const legacyKey = createHash('sha256').update(`${context.owner}\0${request.invocationId}`).digest('hex');
     if (this.store.data.calls[legacyKey]) throw new Error('Legacy invocation has no conversation scope; inspect state before submitting a new invocation');
-    const hash = createHash('sha256').update(JSON.stringify(canonical(request.workflow ? [request.command, args, request.workflow] : [request.command, args]))).digest('hex');
     const previous = this.store.data.calls[key];
     if (previous) {
-      if (previous.hash !== hash) throw new Error('Invocation conflict: parameters changed');
+      if (previous.hash !== hash || (previous.skills && previous.requestId !== request.requestId)) throw new Error('Invocation conflict: parameters changed');
       const pending = this.pending.get(key);
       if (pending) return pending;
-      if (previous.state === 'done') return structuredClone(previous.result);
+      if (previous.state === 'done' || (previous.state === 'failed' && previous.skills)) return structuredClone(previous.skills
+        ? { executed: true, result: previous.result, skills: previous.skills } : previous.result);
       if (previous.state === 'failed') throw new Error(previous.error ?? 'Command failed');
       throw new Error('Previous execution outcome is uncertain; inspect state before retrying');
     }
-    this.store.data.calls[key] = { hash, state: 'reserved', issuedAt: request.issuedAt };
+    // Resolve mounts only after authorization and replay checks, before any plugin or operation journal entry.
+    const loaded = ticket ? this.loaded.get(ticket) ?? new Set<string>() : undefined;
+    const fresh = loaded && definition.skill.length
+      ? this.flows.filter(flow => definition.skill.includes(flow.name) && !loaded.has(flow.name)) : [];
+    const skills = fresh.map(({ name, body }) => ({ name, body }));
+    const blocked = fresh.some(flow => flow.mount.some(item => item.command === request.command && !item.execute));
+    if (blocked) {
+      this.store.data.calls[rawKey] = { hash, state: 'not-executed', issuedAt: request.issuedAt, requestId: request.requestId,
+        result: { executed: false, skills } };
+    } else this.store.data.calls[key] = { hash, state: 'reserved', issuedAt: request.issuedAt, requestId: request.requestId };
     this.store.save();
+    if (ticket && loaded && fresh.length) {
+      for (const item of fresh) loaded.add(item.name);
+      this.loaded.set(ticket, loaded);
+    }
     const excluded = new Set(definition.journalExcludedArgs ?? []);
     const journalArgs = isRecord(args) && excluded.size
       ? Object.fromEntries(Object.entries(args).filter(([key]) => !excluded.has(key))) : args;
@@ -367,11 +423,16 @@ export class CliService {
         startedAt, endedAt, status, events: body.events,
         attributes: { ...body.attributes, channel: context.source, command: request.command, ...(pluginId ? { pluginId } : {}) },
       });
-      if (pluginSpanId && pluginId) this.log?.recordSpan?.({
+      if (!blocked && pluginSpanId && pluginId) this.log?.recordSpan?.({
         traceId: parent.traceId, spanId: pluginSpanId, parentSpanId: spanId, name: 'plugin.command',
         startedAt, endedAt: Date.now(), status, attributes: { command: request.command, pluginId },
       });
     };
+    if (blocked) {
+      const result = this.store.data.calls[rawKey].result;
+      finishSpan('ok', result);
+      return structuredClone(result);
+    }
     if (request.requestId) this.conversations?.operation(context, request.requestId, { ...operation, status: 'pending' });
     const execute = async () => {
       const result = await definition.execute(args, traced, request.invocationId);
@@ -380,18 +441,28 @@ export class CliService {
       return this.captureDecision(traced, request.command, args, key, pluginId);
     };
     const run = execute().then((result) => {
-      this.store.data.calls[key] = { hash, state: 'done', issuedAt: request.issuedAt, result };
+      const failed = isRecord(result) && (result.ok === false || result.accepted === false || result.success === false || Boolean(result.error) || result.status === 'failed');
+      this.store.data.calls[key] = { hash, state: 'done', issuedAt: request.issuedAt, requestId: request.requestId, result, ...(skills.length ? { skills } : {}) };
       this.store.save();
       if (request.requestId) this.conversations?.operation(context, request.requestId,
-        { ...operation, status: 'succeeded', result: operationText(result) }, [journalArgs, result]);
-      finishSpan('ok', result);
-      return structuredClone(result);
+        { ...operation, status: failed ? 'failed' : 'succeeded', result: operationText(result) }, [journalArgs, result]);
+      const response = skills.length ? { executed: true, result, skills } : result;
+      finishSpan(failed ? 'error' : 'ok', response);
+      return structuredClone(response);
     }, (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      this.store.data.calls[key] = { hash, state: 'failed', issuedAt: request.issuedAt, error: message };
+      const result = { ok: false, error: message };
+      this.store.data.calls[key] = { hash, state: 'failed', issuedAt: request.issuedAt, error: message,
+        ...(skills.length ? { requestId: request.requestId, result, skills } : {}) };
       this.store.save();
       if (request.requestId) this.conversations?.operation(context, request.requestId,
         { ...operation, status: 'failed', result: operationText({ error: message }) });
+      // A rejected IPC call cannot deliver the newly loaded instructions to the child.
+      if (skills.length) {
+        const response = { executed: true, result, skills };
+        finishSpan('error', response);
+        return structuredClone(response);
+      }
       finishSpan('error', message);
       throw error;
     }).finally(() => { this.pending.delete(key); });

@@ -8,7 +8,8 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerRuntimeCli } from '../../electron/modules/plugins/registerRuntimeCli';
 import { PluginStorageService } from '../../electron/modules/plugins/PluginStorageService';
-import { registerWorkflowCommands, WorkflowDirectory } from '../../electron/modules/cli/infrastructure/commands/registerWorkflowCommands';
+import { registerWorkflowCommands } from '../../electron/modules/cli/infrastructure/commands/registerWorkflowCommands';
+import { SkillDirectory } from '../../electron/modules/cli/infrastructure/SkillDirectory';
 import { PiFileAccess } from '../../electron/modules/cli/infrastructure/PiFileAccess';
 import { CliService } from '../../electron/modules/cli/service/CliService.js';
 import { CallStore } from '../../electron/modules/cli/infrastructure/CallStore.js';
@@ -39,7 +40,7 @@ async function setup(run?: Runner) {
   const directory = path.resolve('plugins/git');
   fs.symlinkSync(directory, path.join(root, 'git'), 'junction');
   const protectedRoot = path.join(root, 'protected');
-  const directoryStore = new WorkflowDirectory(protectedRoot);
+  const directoryStore = new SkillDirectory(protectedRoot);
   const grants = { read: () => [member.source], write: vi.fn() };
   const store = new CallStore(path.join(root, 'calls.json'));
   const decisions = new MessageDecisions(store);
@@ -57,7 +58,7 @@ async function setup(run?: Runner) {
     cleanup.push(dispose);
     return dispose;
   };
-  expect(cli.list(owner).every(item => item.skill === 'workflow')).toBe(true);
+  expect(cli.list(owner).every(item => item.name.startsWith('workflow.') && !item.skill.length)).toBe(true);
   const dispose = await load();
   const invoke = (command: string, args: object, originRequestId: string, context: CommandContext = owner, workflow?: string) =>
     cli.invoke({ command, args, workflow, originRequestId, requestId: crypto.randomUUID(), issuedAt: Date.now(), invocationId: crypto.randomUUID() }, context);
@@ -115,7 +116,7 @@ it('binds a returned decision marker to the actual command and scopes approval t
 
 it('requires an installed plugin when approving an archived operation', async () => {
   const { cli, invoke, dispose, archive, start, resolve } = await decisionSetup(async () => 'test/demo');
-  const git = cli.list(owner).filter(command => command.skill === 'git');
+  const git = cli.list(owner).filter(command => /^(git|gh)\./.test(command.name));
   expect(git).toHaveLength(18);
   expect(git.every(command => command.audience === 'skill')).toBe(true);
   cli.claim(owner, 'before', 'merge');

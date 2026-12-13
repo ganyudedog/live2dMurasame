@@ -7,12 +7,14 @@ import path from 'node:path';
 import type { CommandTurnKind } from '../../../../shared/cli/contracts.js';
 
 export interface CallRecord {
+  requestId?: string;
+  skills?: { name: string; body: string }[];
   kind?: CommandTurnKind;
   replyToRequestId?: string;
   decisionKeys?: string[];
   visibleDecisions?: string[];
   hash: string;
-  state: 'reserved' | 'done' | 'failed';
+  state: 'reserved' | 'done' | 'failed' | 'not-executed';
   issuedAt: number;
   result?: unknown;
   error?: string;

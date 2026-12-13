@@ -426,7 +426,7 @@ app.whenReady().then(async () => {
     ipcMain.handle('workflow:editor', (event, input: unknown) => {
         if (event.sender !== controlPanelWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw Error('仅限控制面板');
         if (!cliRuntime) throw Error('工作流目录尚未就绪');
-        return editWorkflow(cliRuntime.workflows, cliRuntime.cli, input);
+        return editWorkflow(cliRuntime.skillDirectory, cliRuntime.cli, input);
     });
     if (!isDevServerMode) {
         protocol.handle('app', (request) => {
@@ -482,7 +482,16 @@ app.whenReady().then(async () => {
     }
     if (environmentInitialized) try {
         // CLI adapters read environment settings during construction; initialize only after app readiness.
+        let editorChangePending = false;
         cliRuntime = createCliModule({
+            onEditorChanged: () => {
+                if (editorChangePending) return;
+                editorChangePending = true;
+                queueMicrotask(() => {
+                    editorChangePending = false;
+                    if (controlPanelWindow && !controlPanelWindow.isDestroyed()) controlPanelWindow.webContents.send('workflow:changed');
+                });
+            },
             directory: path.join(app.getPath('userData'), 'cli'),
             protectedRoot: app.getPath('userData'),
             log: backendLog,

@@ -78,6 +78,7 @@ export async function runCoreAgent(options: CoreAgentOptions): Promise<CoreAgent
       ? '只有请求符合当前工作流描述时才能点名派工，否则直接对话。'
       : '对话和查询命令解决不了的事就派工。',
     '派工失败或结算里没有所要的结果，就告诉用户办不到，不用记忆、印象或猜测补上。',
+    '命令完成只以本单命令回执中成功的插件结果为准。仅加载流程、缺少编号、未调用、失败或仍在排队均不能说已完成。',
     buildStage2SystemPrompt({ ...reply, speechEnabled: reply?.speechEnabled === true }),
     formatLocalClock(),
   ].join('\n');

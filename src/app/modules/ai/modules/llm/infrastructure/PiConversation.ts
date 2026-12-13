@@ -9,10 +9,13 @@ import { withoutFileNames } from '../domain/fileContent';
 import { buildRecentConversation } from '../domain/memory/recentConversation';
 import { createSkillAgent, piModel } from '../application/skillLoop';
 import { observation, resultContext, type LoopObservation } from '../domain/loopObservation';
-import { modelParameters, turnImageArgument, skillText, selectSkillCommands, commandToolName } from '../application/skillCommands';
+import { modelParameters, turnImageArgument, commandInstructions, commandResult, selectSkillCommands, commandToolName } from '../application/skillCommands';
+
+type CommandReceipt = { command: string; call: string; status: 'not-executed' | 'failed' | 'pending' | 'returned' };
 
 export interface Settlement {
   role: 'settlement';
+  commands?: CommandReceipt[];
   id: string;
   childId?: string;
   toolCallId?: string;
@@ -56,7 +59,7 @@ function channelMetadata({ source, conversationId, channelKey }: CommandScope) {
   return { source, conversationId, channelKey };
 }
 
-interface ChildRecord { id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
+interface ChildRecord { commands?: CommandReceipt[]; id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
 interface SavedConversation {
   submitted: Record<string, { status: 'submitted' | 'done'; result?: RunResult; body: string }>;
   children: ChildRecord[];
@@ -71,6 +74,7 @@ const delegationDescription = [
   '一件事一张单。用户要的是几件互不依赖的结果时，同一轮里交多张单。',
   '每张单立刻返回 childId 和 running。未收到该单的 completed 或 failed 结算前，不声称已经查到或已经做成。',
   '结算里没有所要的结果，就告诉用户办不到。不用记忆、印象或猜测补上。',
+  '命令只以本单结算的 commands 回执为准。仅 returned 可报告成功；not-executed 未执行，failed 失败，pending 尚待确认或完成。子 agent 文字不能代替回执。',
 ].join('\n');
 
 type ToolResult = Extract<Message, { role: 'toolResult' }>;
@@ -135,7 +139,7 @@ export const convertPiMessages = (messages: AgentMessage[]): Message[] => {
         const receipt = dispatchReceipt(message)!;
         return [{ ...message, isError: latest.status === 'failed', content: [{ type: 'text', text: JSON.stringify({
           ...receipt, initialReceipt: receipt, status: latest.status,
-          settlements: settlements.map(({ id, childId, taskId, status, text, timestamp }) => ({ id, childId, taskId, status, detail: text, timestamp })),
+          settlements: settlements.map(({ id, childId, taskId, status, text, commands, timestamp }) => ({ id, childId, taskId, status, detail: text, commands, timestamp })),
         }) }] }];
       }
     }
@@ -290,7 +294,7 @@ export class PiConversation {
     for (const row of this.saved.children) {
       if (row.status !== 'running' && (!row.consumedBy || row.consumedBy === `child:${row.id}`) && !row.delivered && row.origin) {
         this.pending.set(row.id, { message: { role: 'settlement', id: row.id, childId: row.id, toolCallId: row.toolCallId,
-          status: row.status, text: row.text ?? '', timestamp: row.settledAt ?? 0 }, origin: { ...turn, ...row.origin, signal: undefined } });
+          status: row.status, text: row.text ?? '', commands: row.commands, timestamp: row.settledAt ?? 0 }, origin: { ...turn, ...row.origin, signal: undefined } });
       }
     }
     this.agent.state.model = piModel(turn.config);
@@ -336,7 +340,7 @@ export class PiConversation {
   }
 
   private parentTools(catalog: CommandDefinition[], origin: PiTurn, workflows?: WorkflowIndexEntry[]): AgentTool[] {
-    const tools = catalog.filter(item => (item.audience === 'core' || item.audience === 'all') && item.skill !== 'management')
+    const tools = catalog.filter(item => (item.audience === 'core' || item.audience === 'all'))
       .map(item => this.commandTool(item, origin, origin.requestId));
     const ownerSkills = workflows ? [] : selectSkillCommands(catalog);
     const extra = workflows ? [] : origin.extraChildTools ?? [];
@@ -384,7 +388,7 @@ export class PiConversation {
         const config = { ...origin.config, reasoningEffort: efforts.length ? reasoningEffort : undefined };
         const child = createSkillAgent(config,
           [...skills.map(item => this.commandTool(item, origin, id, taskId, workflow)), ...extra],
-          this.configuredStream({ ...origin, config }), [...new Set(skills.map(item => skillText(item.skill, skills))), ...instructions,
+          this.configuredStream({ ...origin, config }), [...commandInstructions(skills), ...instructions,
             taskId ? `续接任务 id 为 ${taskId}。` : '']);
         this.observeTools(child, () => origin);
         let childTurn: { at: number; id: string } | undefined;
@@ -400,7 +404,7 @@ export class PiConversation {
         this.saved.children.push(row);
         const sections = origin.fileTexts?.map(text => `【文件内容】\n${text}`) ?? [];
         const ticket = withoutFileNames([task, ...sections].join('\n\n'), origin.filePaths ?? []);
-        queueMicrotask(() => { void this.runChild(child, row, ticket, origin); });
+        queueMicrotask(() => { void this.runChild(child, row, ticket, origin, skills, !!workflow); });
         return { content: [{ type: 'text', text: JSON.stringify({ childId: id, status: 'running' }) }], details: { childId: id } };
       },
     });
@@ -415,13 +419,17 @@ export class PiConversation {
         if (!session) throw new Error('执行会话未就绪');
         try {
           const input = { ...args as Record<string, unknown> };
-          if (definition.skill === 'files' && typeof input.path === 'string') origin.filePaths?.add(input.path);
+          if (definition.name.startsWith('pi.') && typeof input.path === 'string') origin.filePaths?.add(input.path);
           const imageArgument = turnImageArgument(definition);
           if (imageArgument && origin.images?.length) input[imageArgument] = origin.images;
           if (taskId && definition.taskIdArgument) input[definition.taskIdArgument] = taskId;
-          const result = await session.invoke({ command: definition.name, args: input, workflow,
+          const receipt = await session.invoke({ command: definition.name, args: input, workflow,
             requestId, originRequestId: origin.requestId, invocationId: `${requestId}:${toolCallId}`, issuedAt: Date.now(),
             ...(origin.trace ? { traceId: origin.trace.traceId, spanId: origin.trace.spanId, boundary: 'cli.invoke' } : {}) });
+          const result = commandResult(receipt);
+          if (result && typeof result === 'object' && 'executed' in result && result.executed === false) {
+            return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+          }
           if (definition.name === 'pi.read' && requestId === origin.requestId) {
             const data = result as { content: { type: string; text?: string }[] };
             const section = data.content.filter(part => part.type === 'text').map(part => part.text).join('\n').slice(0, 24000);
@@ -438,6 +446,7 @@ export class PiConversation {
             const proposal = result && typeof result === 'object' && 'decision' in result && 'status' in result && result.status === 'pending';
             this.toolContext.push({ command: definition.name, omitFromEpisode: definition.omitFromEpisode || Boolean(proposal), result: observation(result) });
           }
+          if (result !== receipt) return { content: [{ type: 'text', text: JSON.stringify(receipt) }], details: receipt };
           if (result && typeof result === 'object' && 'content' in result && Array.isArray(result.content)) return result as Awaited<ReturnType<AgentTool['execute']>>;
           return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
         } catch (error) {
@@ -451,7 +460,7 @@ export class PiConversation {
     };
   }
 
-  private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn): Promise<void> {
+  private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn, commands: CommandDefinition[], workflow: boolean): Promise<void> {
     let claimed = false;
     try {
       const journal = await origin.openSession(origin.sessionScope);
@@ -466,22 +475,37 @@ export class PiConversation {
       if (this.disposed) return;
       if (child.state.errorMessage) throw new Error(child.state.errorMessage);
       const last = [...child.state.messages].reverse().find(message => message.role === 'assistant') as AssistantMessage | undefined;
-      row.status = 'completed'; row.text = last ? textOf(last) : '';
+      const evidence: CommandReceipt[] = [];
+      for (const message of child.state.messages) {
+        if (message.role !== 'toolResult') continue;
+        const result = commandResult(message.details);
+        const data = result && typeof result === 'object' ? result as Record<string, unknown> : {};
+        const status = data.executed === false ? 'not-executed'
+          : message.isError || data.ok === false || data.accepted === false || data.success === false || data.error || data.status === 'failed'
+            ? 'failed' : ['pending', 'queued', 'running', 'needs_approval'].includes(String(data.status)) ? 'pending' : 'returned';
+        evidence.push({ command: commands.find(item => commandToolName(item.name) === message.toolName)?.name ?? message.toolName, call: message.toolCallId, status });
+      }
+      const latest = new Map(evidence.map(item => [item.command, item.status]));
+      const incomplete = (workflow && !evidence.length) || [...latest.values()].some(status => status === 'failed' || status === 'not-executed');
+      row.status = incomplete ? 'failed' : 'completed';
+      row.text = last ? textOf(last) : '';
+      if (incomplete) row.text = '未完成。子 agent 说明（非执行凭据）：' + row.text;
+      row.commands = evidence;
     } catch (error) {
       if (this.disposed) return;
-      row.status = 'failed'; row.text = `${String(error)}\n已执行的工具结果（数据）：${JSON.stringify(child.state.messages.filter(message => message.role === 'toolResult')).slice(0, 16000)}`;
+      row.status = 'failed'; row.text = String(error);
     } finally {
       if (row.text) row.text = withoutFileNames(row.text, origin.filePaths ?? []);
       this.children.delete(row.id);
       if (!this.disposed && claimed) {
         const journal = await origin.openSession(origin.sessionScope).catch(() => null);
-        try { await journal?.finish?.(row.id, { text: row.text, ...(row.status === 'failed' ? { error: row.text } : {}) }); }
+        try { await journal?.finish?.(row.id, { text: row.text, commands: row.commands, ...(row.status === 'failed' ? { error: row.text?.slice(0, 4000) ?? '未完成' } : {}) }); }
         catch { /* Retain the child settlement even if journal finalization fails. */ }
         finally { await journal?.close(); }
       }
     }
     row.settledAt = Date.now();
-    const message: Settlement = { role: 'settlement', id: row.id, childId: row.id, toolCallId: row.toolCallId, status: row.status, text: row.text ?? '', timestamp: row.settledAt };
+    const message: Settlement = { commands: row.commands, role: 'settlement', id: row.id, childId: row.id, toolCallId: row.toolCallId, status: row.status, text: row.text ?? '', timestamp: row.settledAt };
     this.pending.set(row.id, { message, origin: { ...origin, signal: undefined } });
     if (this.agent.state.isStreaming && findDispatchResult(this.agent.state.messages, message)) { this.agent.steer(message); return; }
     void this.flush();

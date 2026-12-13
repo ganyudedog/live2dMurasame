@@ -42,7 +42,7 @@ describe('runtime CLI registration', () => {
     storage.set('other-plugin', 'note', 'private');
     const remove = await registerRuntimeCli(cli, root, { error: () => {}, open: () => ({ traceId: '', event() {} }) }, storage);
     const listed = cli.list(context);
-    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: 'notes', instructions: '先确认内容。', taskIdArgument: 'taskId' });
+    expect(listed.find((item) => item.name === 'notes.add')).toMatchObject({ skill: [], instructions: '先确认内容。', taskIdArgument: 'taskId' });
     await expect(cli.invoke({
       invocationId: 'notes-1', issuedAt: Date.now(), command: 'notes.add', args: { text: 'hello' },
     }, context)).resolves.toEqual({ saved: 'hello', hostFields: ['captureReturnRoute', 'invoke', 'publishResult', 'report', 'storage'] });

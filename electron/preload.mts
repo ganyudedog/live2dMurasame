@@ -231,3 +231,8 @@ contextBridge.exposeInMainWorld('TtsDiagnosticsAPI', TtsDiagnosticsAPI);
 contextBridge.exposeInMainWorld('PluginStorageAPI', PluginStorageAPI);
 contextBridge.exposeInMainWorld('CliAPI', CliAPI);
 contextBridge.exposeInMainWorld('workflowEditor', (input: unknown) => ipcRenderer.invoke('workflow:editor', input));
+contextBridge.exposeInMainWorld('onWorkflowChanged', (callback: () => void) => {
+  const listener = () => callback();
+  ipcRenderer.on('workflow:changed', listener);
+  return () => { ipcRenderer.removeListener('workflow:changed', listener); };
+});

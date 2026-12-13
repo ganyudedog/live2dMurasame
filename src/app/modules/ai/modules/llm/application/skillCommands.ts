@@ -19,14 +19,20 @@ export function modelParameters(definition: CommandDefinition) {
   const { [argument]: _turnInput, ...visible } = properties;
   return { ...schema, properties: visible, ...(Array.isArray(schema.required) ? { required: schema.required.filter(name => name !== argument) } : {}) };
 }
-export const skillText = (name: string, commands: CommandDefinition[]): string => {
-  const extras = commands.filter((definition) => definition.skill === name)
-    .map((definition) => definition.instructions?.trim()).filter((line): line is string => Boolean(line));
-  const builtin = builtinSkillInstructions[name] ?? '';
-  return [builtin, ...new Set(extras)].filter(Boolean).join('\n')
-    || commands.filter((definition) => definition.skill === name).map((definition) => `${definition.name}: ${definition.description}`).join('\n');
-};
+export function commandInstructions(commands: CommandDefinition[]): string[] {
+  const instructions = new Set<string>();
+  for (const command of commands) {
+    if (command.name.startsWith('config.')) instructions.add(builtinSkillInstructions.settings);
+    if (command.name.startsWith('pi.')) instructions.add(builtinSkillInstructions.development);
+    if (command.instructions?.trim()) instructions.add(command.instructions.trim());
+  }
+  return [...instructions];
+}
 
-export const selectSkillCommands = (catalog: CommandDefinition[]) => catalog.filter(item =>
-  item.audience !== 'core' && item.skill !== 'management');
+export function commandResult(value: unknown) {
+  return value && typeof value === 'object' && 'executed' in value && value.executed === true
+    && 'skills' in value && Array.isArray(value.skills) && 'result' in value ? value.result : value;
+}
+
+export const selectSkillCommands = (catalog: CommandDefinition[]) => catalog.filter(item => item.audience !== 'core');
 export const commandToolName = (name: string) => name.startsWith('pi.') ? name.slice(3) : name.replaceAll('.', '_');

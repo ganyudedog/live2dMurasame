@@ -36,7 +36,6 @@ interface RuntimeCliCommand {
   executionMode?: 'parallel' | 'sequential';
   audience: 'core' | 'skill' | 'all';
   name: string;
-  skill: string;
   description: string;
   instructions?: string;
   omitFromEpisode?: boolean;
@@ -78,7 +77,7 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
   const source = isRecord(module) ? module.commands ?? (isRecord(module.default) ? module.default.commands : undefined) : undefined;
   if (!Array.isArray(source)) return [];
   return source.flatMap((item) => {
-    if (!isRecord(item) || typeof item.name !== 'string' || typeof item.skill !== 'string' || typeof item.description !== 'string' || typeof item.execute !== 'function') return [];
+    if (!isRecord(item) || typeof item.name !== 'string' || typeof item.description !== 'string' || typeof item.execute !== 'function') return [];
     const parameters = isRecord(item.parameters) ? item.parameters : { type: 'object', additionalProperties: false };
     return [{
       name: item.name,
@@ -86,7 +85,6 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
       ...(typeof item.requestKey === 'function' ? { requestKey: item.requestKey as RuntimeCliCommand['requestKey'] } : {}),
       ...(item.executionMode === 'sequential' ? { executionMode: 'sequential' as const } : {}),
       audience: item.audience === 'core' || item.audience === 'all' ? item.audience : 'skill',
-      skill: item.skill,
       description: item.description,
       ...(typeof item.instructions === 'string' ? { instructions: item.instructions } : {}),
       ...(item.omitFromEpisode === true ? { omitFromEpisode: true } : {}),
@@ -157,7 +155,6 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
           requires: command.requires,
           requestKey: command.requestKey,
           executionMode: command.executionMode,
-          skill: command.skill,
           description: command.description,
           ...(command.instructions ? { instructions: command.instructions } : {}),
           ...(command.omitFromEpisode === true ? { omitFromEpisode: true } : {}),

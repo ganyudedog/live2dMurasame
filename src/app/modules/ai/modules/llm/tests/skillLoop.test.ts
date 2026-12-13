@@ -13,7 +13,7 @@ const setup = () => {
       { name: 'jobs.run', skill: 'development', description: 'run', parameters: { type: 'object', properties: {} } },
       { name: 'jobs.history', audience: 'core', skill: 'development', description: 'history', parameters: { type: 'object', properties: {} } },
       { name: 'config.get', skill: 'settings', description: 'get', parameters: { type: 'object', properties: {} } },
-      { name: 'config.update', skill: 'management', description: 'admin', parameters: {} },
+      { name: 'config.update', audience: 'core', skill: [], description: 'admin', parameters: {} },
     ] : request.command === 'jobs.directories' ? [{ id: 'project' }] : { id: 'task-1', status: 'queued', requestId: request.requestId }),
   };
   return session;

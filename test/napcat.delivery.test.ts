@@ -156,6 +156,27 @@ it('sends a sticker following sentence punctuation as an image, without leaking 
   } finally { client.dispose(); }
 });
 
+it('identifies the current group member even after a reply addressed to the owner', async () => {
+  const { client, socket } = await setup();
+  client.updateDirectory({ ...EMPTY_DIRECTORY, ownerUserId: '40004', users: {
+    '20002': { userId: '20002', nickname: '社老师', defaultAddress: '社老师', sceneAddresses: {}, relationship: '', description: '' },
+  } });
+  try {
+    complete.mockResolvedValueOnce(fixtureText('主人，查回来了。'));
+    socket.receive({ ...group('ai 查一下', 21), user_id: 40004 });
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    expect(JSON.stringify(complete.mock.lastCall?.[0].messages[0].content)).toContain('绑定用户本人');
+    socket.ack(0, 'ok');
+    complete.mockResolvedValueOnce(fixtureText('社老师，稍等。'));
+    socket.receive(group('ai 4.1 pro 似了吗？', 22));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
+    const prompt = complete.mock.lastCall?.[0].messages[0].content;
+    expect(prompt).toContain('"id":"20002","address":"社老师","isOwner":false');
+    expect(prompt).toContain('当前发言人不是绑定主人');
+    socket.ack(1, 'ok');
+  } finally { await client.dispose(); }
+});
+
 it('exports a single admitted QQ turn and sibling command and receipt spans', async () => {
   modelTools();
   const { client, socket, spans, submissions } = await setup();
@@ -240,8 +261,8 @@ it('maps a quoted QQ receipt to its archived request even when get_msg fails', a
 it.each([
   ['completed', '是。\n核对完成。'], ['failed', '原线程已被占用，本次任务未启动。'],
 ])('returns the %s result through the original QQ route and remembers its receipt after reload', async (status, detail) => {
-  const { client, scheduler, log, socket, submissions } = await setup(undefined, async (_options, _request, turn) => {
-    if (_request.requestId?.startsWith('task:')) turn.emit({ status: 'done', text: `已核对任务状态：${status}。` });
+  const { client, scheduler, log, socket, submissions, storage } = await setup(undefined, async (_options, _request, turn) => {
+    if (_request.requestId?.startsWith('task:')) turn.emit({ status: 'done', text: `已核对任务状态：${status}。${status === 'completed' ? '[得意]' : ''}` });
     else turn.emit({ status: 'done', text: '任务已受理' });
   });
   const results = new Map<string, unknown>();
@@ -255,6 +276,8 @@ it.each([
   const desktop = { submitInboxItem: vi.fn(), onTextResponse: vi.fn(() => () => {}) };
   let stop = () => {};
   try {
+    const url = 'https://example.test/proud.png';
+    await storage.set('stickerLabel', { '10001': { '0123456789abcdef': { description: '得意', url } } });
     socket.receive(group('ai 请开始'));
     await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
     socket.ack(0, 'ok');
@@ -268,7 +291,8 @@ it.each([
     await vi.waitFor(() => expect(socket.sent).toHaveLength(2));
     const answer = `已核对任务状态：${status}。`;
     expect(socket.sent[1]).toMatchObject({ action: 'send_group_msg', params: { group_id: '30003',
-      message: [{ type: 'text', data: { text: answer } }] } });
+      message: [{ type: 'text', data: { text: answer } },
+        ...(status === 'completed' ? [{ type: 'image', data: { file: url } }] : [])] } });
     socket.receive({ echo: socket.sent[1].echo, status: 'ok', retcode: 0, data: { message_id: 987 } });
     await tick();
     changed?.('reports');

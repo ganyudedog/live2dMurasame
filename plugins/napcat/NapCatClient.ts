@@ -98,9 +98,11 @@ export class NapCatClient {
     const channel = this.options.ai.openChannel({
       source: this.options.source,
       deliverReport: async report => {
-        if (!this.account || !report.requestId.startsWith(this.account + ':') || this.blocked(report.conversationId)) return 'pending';
-        return this.outbox.deliverReport({ id: report.id, conversationId: report.conversationId,
-          message: [{ type: 'text', data: { text: report.text } }], parent: report.trace });
+        const account = this.account;
+        if (!account || !report.requestId.startsWith(account + ':') || this.blocked(report.conversationId)) return 'pending';
+        const message = await this.outgoingMessage(report.text);
+        if (this.account !== account || this.blocked(report.conversationId)) return 'pending';
+        return this.outbox.deliverReport({ id: report.id, conversationId: report.conversationId, message, parent: report.trace });
       },
       conversationId: 'qq',
       interaction: normalizeInteractionSettings(this.settings),
@@ -458,18 +460,21 @@ export class NapCatClient {
       .filter((item) => /^[a-f0-9]{16}$/.test(item.id) && item.description.trim() && /^https?:\/\//.test(item.url))
       .slice(0, 12);
   }
-  private async reminderStickers() {
+  private async currentStickers() {
     if (this.account) return this.labeledStickers(this.account);
     const labels = await loadStickerLabels(this.options.storage);
     const accounts = Object.keys(labels);
     return accounts.length === 1 ? this.labeledStickers(accounts[0]) : [];
   }
+  private async outgoingMessage(text: string): Promise<Segment[]> {
+    const message = stickerMessage(text, await this.currentStickers());
+    return message.length ? message : [{ type: 'text', data: { text } }];
+  }
   private async enqueueReminder(text: string, id: string, conversationId: string) {
-    const message = stickerMessage(text, await this.reminderStickers());
     return this.outbox.enqueue({
       id,
       conversationId,
-      message: message.length ? message : [{ type: 'text', data: { text } }],
+      message: await this.outgoingMessage(text),
       reminder: true,
     });
   }

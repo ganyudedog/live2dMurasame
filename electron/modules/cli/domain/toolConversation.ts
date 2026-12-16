@@ -117,7 +117,10 @@ export const rememberIdentifiers = (state: ToolConversation, value: unknown): vo
 /** A bounded projection; trimming this view never deletes the persisted journal. */
 export const conversationView = (state: ToolConversation, currentRequest: string): CommandClaim => {
   const history = state.turns.filter((turn) => turn.requestId !== currentRequest);
-  const bounded = history.map((turn) => boundedTurn(turn, 11 * 1024));
+  // History reads contain earlier views. Re-injecting them recursively crowds out the actual work.
+  const bounded = history.map(turn => boundedTurn({ ...turn, operations: turn.operations.filter(
+    op => op.command !== 'memory.history' && op.command !== 'tools.history',
+  ) }, 11 * 1024));
   const view = { summary: state.summary, exactIdentifiers: state.facts, turns: bounded.map((item) => item.turn),
     notice: bounded.some((item) => item.truncated) ? TRIM_NOTICE : undefined };
   while (byteSize(view) > CONTEXT_BYTES && view.turns.length > 1) {

@@ -33,6 +33,7 @@ function readSegments(value: unknown, self: string) {
   const images: Record<string, unknown>[] = [];
   const files: Record<string, unknown>[] = [];
   const mentions = new Map<string, { id: string; name?: string }>();
+  const selfOffsets: number[] = [];
   for (const segment of value) {
     if (!record(segment) || !record(segment.data)) continue;
     const d = segment.data;
@@ -42,7 +43,10 @@ function readSegments(value: unknown, self: string) {
     }
     if (segment.type === 'at') {
       const qq = id(d.qq);
-      if (qq === self) atSelf = true;
+      if (qq === self) {
+        atSelf = true;
+        selfOffsets.push(text.length);
+      }
       else if (isQqUserId(qq)) {
         const name = cleanName(d.name);
         if (mentions.size < 32) mentions.set(qq, { id: qq, name });
@@ -59,6 +63,9 @@ function readSegments(value: unknown, self: string) {
       body = true;
       text += segment.type === 'face' ? `[表情 ${id(d.id)}]` : '[图片]';
     }
+  }
+  if (mentions.size) {
+    for (const offset of selfOffsets.reverse()) text = text.slice(0, offset) + '@[机器人自己]' + text.slice(offset);
   }
   return { text: text.trim(), images, files, body, mentions: [...mentions.values()], atSelf, replyId };
 }

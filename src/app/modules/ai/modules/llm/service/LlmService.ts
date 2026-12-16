@@ -303,7 +303,7 @@ export class LlmService {
           await this.feedback(id, presentation.sentences);
           options.trace.recordDeliveredTurn?.(userText, text, 'local', deliveryStarted);
           await this.memory.persistConversation(memoryRuntime, '任务结算', text, options.trace,
-            { requestId: id, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
+            { requestId: id, toolContext: _origin.toolContext, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
         },
         config: {
           apiKey: resolved.apiKey,

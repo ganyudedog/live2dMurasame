@@ -27,6 +27,39 @@ function setup(stream: StreamFn) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Pi conversation dispatch and settlement', () => {
+  it('shares member workflow startup, releases failed reservations and keeps different tasks independent', async () => {
+    const directory = deferred();
+    const children = deferred();
+    const { runtime, turn } = setup(async (_, context) => {
+      if (JSON.stringify(context.messages).includes('最终文本作为结算数据')) await children.promise;
+      return complete(text('收到'));
+    });
+    const load = vi.fn(async () => ({ commands: catalog.slice(1), body: '执行流程', constraints: {} }));
+    load.mockImplementationOnce(async () => { await directory.promise; throw Error('目录离线'); });
+    const session = { close: async () => {}, invoke: async ({ command, workflow }: { command: string; workflow?: string }) => {
+      if (command === 'workflow.list') return [{ name: 'feedback', description: '反馈' }];
+      return workflow ? load() : [{ ...catalog[0], name: 'workflow.list' }];
+    } };
+    try {
+      await runtime.run({ ...turn, sessionScope: { source: 'plugin:qq', senderId: 'member', conversationId: 'group' },
+        openSession: async () => session as never });
+      const delegate = runtime.agent.state.tools.find(tool => tool.name === 'delegate_skill')!;
+      const submit = (task = '记录反馈') => delegate.execute(crypto.randomUUID(), { task, workflow: 'feedback' });
+      const pending = Promise.allSettled([submit(), submit()]);
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+      directory.resolve();
+      expect(await pending).toMatchObject([{ status: 'rejected', reason: Error('目录离线') }, { status: 'rejected', reason: Error('目录离线') }]);
+      const [first, duplicate, other] = await Promise.all([submit(), submit(), submit('查询反馈')]);
+      const id = (first.details as { childId: string }).childId;
+      expect(duplicate.details).toMatchObject({ existingChildId: id, reused: true });
+      expect(other.details).not.toMatchObject({ childId: id });
+      expect(load).toHaveBeenCalledTimes(3);
+    } finally {
+      runtime.dispose();
+      directory.resolve();
+      children.resolve();
+    }
+  });
   it('rebuilds the latest ten turns from the scoped history and deduplicates requests', async () => {
     const stream = vi.fn<StreamFn>((_model, context) => {
       expect(JSON.stringify(context.messages)).toContain('角色人设');
@@ -64,6 +97,15 @@ describe('Pi conversation dispatch and settlement', () => {
     const child = runtime.agent.state.messages.find(item => item.role === 'toolResult');
     expect(JSON.stringify(child)).toContain('childId');
     expect(deliver).not.toHaveBeenCalled();
+    await runtime.run({ ...turn, requestId: 'followup', text: '查到了吗',
+      openSession: async () => ({ ...await turn.openSession() as object, claim: async () => ({ context: '上次执行记录' }) }) as never });
+    expect(snapshots.at(-1)).toContain('上次执行记录');
+    expect(snapshots.at(-1)).toContain('运行中派工');
+    expect(snapshots.at(-1)).toContain('执行任务');
+    const delegate = runtime.agent.state.tools.find(tool => tool.name === 'delegate_skill')!;
+    const duplicate = await delegate.execute('second-call', { task: '执行任务' });
+    expect(duplicate.details).toMatchObject({ reused: true, status: 'running' });
+    expect(JSON.stringify(child)).toContain((duplicate.details as { existingChildId: string }).existingChildId);
     release.resolve();
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.any(String), '父确认任务完成', expect.objectContaining({ requestId: 'one' })));
     expect(snapshots.some(snapshot => snapshot.includes('settlements') && snapshot.includes('completed'))).toBe(true);

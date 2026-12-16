@@ -127,7 +127,7 @@ export const createDefaultConversationExecutor = (
           if (archive && modelPath) await memory.appendConversation({ source: options.source, modelPath, archive: origin.sessionScope?.memoryArchive ?? archive,
             isOwner: origin.sessionScope?.verifiedPrivateOwner,
             requestId: id, conversationId: origin.sessionScope?.conversationId ?? context.conversationId, sender: origin.sender,
-            userText: '任务结算', assistantText: text, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
+            userText: '任务结算', assistantText: text, toolContext: origin.toolContext, at: Date.now(), receivedAt: Date.now(), completedAt: Date.now() });
         },
         config: {
         apiKey: global.apiKey,

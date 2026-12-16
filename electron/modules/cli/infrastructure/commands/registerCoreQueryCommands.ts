@@ -2,6 +2,7 @@ import type { MessageDecisions } from '../../service/MessageDecisions.js';
 import { z } from 'zod';
 import type { ModelCommandDependencies } from '../../../modelenv/application/updateModelConfiguration.js';
 import type { CliService } from '../../service/CliService.js';
+import type { CommandContext } from '../../service/commandTypes.js';
 import type { ToolConversationService } from '../../service/ToolConversationService.js';
 
 const historyQuery = z.object({
@@ -25,10 +26,35 @@ export const registerCoreQueryCommands = (
       return messages.resolve(cli, context, path, id, approved);
     },
   });
+  const recall = (args: z.infer<typeof historyQuery>, context: CommandContext, modelPath: string) => {
+    const ownerLookup = context.local || (context.verifiedPrivateOwner === true && !!context.senderId);
+    const cache = new Map<string, ReturnType<ToolConversationService['read']>>();
+    let eligible: Set<string> | undefined;
+    const settlementContext = (archive: typeof context.memoryArchive | null, conversationId: unknown, senderId: string | undefined, requestId: string) => {
+      if (!ownerLookup || archive?.scope === 'group') return;
+      const source = !archive ? 'local' : archive.platform === 'feishu' ? 'plugin:live2d.feishu'
+        : archive.platform === 'qq' ? 'plugin:live2d.napcat-bridge' : undefined;
+      if (!source || (archive && (typeof conversationId !== 'string' || !senderId))) return;
+      const scope = { source, conversationId: typeof conversationId === 'string' ? conversationId : 'desktop', senderId };
+      const key = JSON.stringify(scope);
+      if (!cache.has(key)) cache.set(key, conversations.read(scope));
+      const turn = cache.get(key)?.turns.find(item => item.requestId === requestId);
+      if (!turn) return;
+      eligible ??= new Set(cli.list(context).filter(item => item.audience !== 'core' && !item.omitFromEpisode).map(item => item.name));
+      const results = turn.operations.filter(op => eligible?.has(op.command))
+        .map(({ command, args, status, result }) => ({ command, args, status, result: result?.slice(0, 256) }));
+      if (results.length) return JSON.stringify({ results });
+    };
+    return dependencies.modelEnvironmentService.recallMemoryEpisodes(modelPath, {
+      archive: context.memoryArchive, includePersonal: ownerLookup, ownerLookup, settlementContext,
+      dates: args.dates, query: args.query, maxChars: 12000,
+    });
+  };
   cli.register('memory.history', {
     audience: 'core',
     skill: 'memory',
-    description: '读取当前会话最近十轮。已验证主人还包含个人归档。可指定日期或查询词召回较早内容。',
+    description: '无参数读取最近十轮。用户主动追问历史时传 query 或 dates，可检索任务结算和工具记录，已验证主人在群聊也可查跨端个人归档。',
+    omitFromEpisode: true,
     schema: historyQuery,
     execute: (args, context) => {
       const modelPath = dependencies.live2dEnvironmentService.snapshot().activeModelPath;
@@ -37,13 +63,7 @@ export const registerCoreQueryCommands = (
       if (!context.local && !archive) return { status: 'empty', turns: [] };
       const includePersonal = context.local || (context.verifiedPrivateOwner === true && archive?.scope === 'private');
       if (args.query || args.dates?.length) {
-        return dependencies.modelEnvironmentService.recallMemoryEpisodes(modelPath, {
-          archive,
-          includePersonal,
-          dates: args.dates,
-          query: args.query,
-          maxChars: 12000,
-        });
+        return recall(args, context, modelPath);
       }
       const history = dependencies.modelEnvironmentService.loadRecentMemoryTurns(modelPath, {
         archive,
@@ -73,8 +93,14 @@ export const registerCoreQueryCommands = (
   cli.register('tools.history', {
     audience: 'core',
     skill: 'memory',
-    description: '读取当前会话已记录的命令调用和结果。',
-    schema: z.object({}).strict(),
-    execute: (_args, context) => conversations.read(context),
+    description: '无参数读取当前会话命令账本。传 query 或 dates 检索归档中的工具记录，已验证主人可跨端查找。',
+    omitFromEpisode: true,
+    schema: historyQuery,
+    execute: (args, context) => {
+      if (!args.query && !args.dates?.length) return conversations.read(context);
+      const path = dependencies.live2dEnvironmentService.snapshot().activeModelPath;
+      if (typeof path !== 'string' || !path || (!context.local && !context.memoryArchive)) return { status: 'empty', matches: [] };
+      return recall(args, context, path);
+    },
   });
 };

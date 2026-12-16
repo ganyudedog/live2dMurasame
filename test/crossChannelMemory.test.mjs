@@ -1,4 +1,8 @@
 import { CliService } from '../electron/modules/cli/service/CliService';
+import { z } from 'zod';
+import { MessageDecisions } from '../electron/modules/cli/service/MessageDecisions';
+import { ToolConversationService } from '../electron/modules/cli/service/ToolConversationService';
+import { JsonToolConversationRepository } from '../electron/modules/cli/infrastructure/JsonToolConversationRepository';
 import { CallStore } from '../electron/modules/cli/infrastructure/CallStore';
 import { registerCoreQueryCommands } from '../electron/modules/cli/infrastructure/commands/registerCoreQueryCommands';
 import fs from 'node:fs';
@@ -24,12 +28,15 @@ it('passes a private QQ fact to the Feishu and desktop model prompts and exclude
   fs.mkdirSync(modelPath);
   const snapshot = { activeModelPath: modelPath, globalModelConfig: { apiKey: 'fixture',
     llmModels: [{ id: 'model', efforts: [], probedAt: 1 }] }, modelConfig: { actions: [] } };
-  const cli = new CliService(new CallStore(path.join(state.dir, 'calls.json')), { read: () => ['plugin:qq', 'plugin:feishu'] });
+  const store = new CallStore(path.join(state.dir, 'calls.json'));
+  const cli = new CliService(store, { read: () => ['plugin:qq', 'plugin:feishu'] });
+  const conversations = new ToolConversationService(new JsonToolConversationRepository(path.join(state.dir, 'conversations')));
+  cli.register('web.search', { audience: 'skill', description: 'search', schema: z.object({ query: z.string() }), execute: vi.fn() });
   registerCoreQueryCommands(cli, {
     live2dEnvironmentService: { snapshot: () => ({ activeModelPath: modelPath }) },
     modelEnvironmentService: { loadRecentMemoryTurns: loadRecentModelMemoryTurns, recallMemoryEpisodes: recallModelMemoryEpisodes,
       getMemory: loadModelMemoryDocuments },
-  }, { read: () => ({}) });
+  }, conversations, new MessageDecisions(store));
   vi.stubGlobal('window', { MemoryAPI: {
     get: async () => loadModelMemoryDocuments(modelPath),
     appendConversation: async input => appendModelMemoryConversation(modelPath, input),
@@ -71,6 +78,20 @@ it('passes a private QQ fact to the Feishu and desktop model prompts and exclude
     expect(history()).toContain(fact);
     expect(await ask('qq','group','room3','guest','编号是什么','group',false)).toMatchObject({ text: '收到' });
     expect(JSON.stringify(complete.mock.lastCall[0].messages)).not.toContain(fact);
+    const scope = { source: 'plugin:live2d.feishu', conversationId: 'room2', senderId: 'fs-owner' };
+    conversations.claim(scope, 'ticket', '今日资讯');
+    conversations.operation(scope, 'ticket', { command: 'web.search', invocationId: 'search', status: 'succeeded', args: '{"query":"sculta"}' });
+    conversations.finish(scope, 'ticket');
+    appendModelMemoryConversation(modelPath, { archive: { platform: 'feishu', scope: 'private', id: 'room2' },
+      requestId: 'ticket', conversationId: 'room2', sender: { id: 'fs-owner' }, isOwner: true, userText: '任务结算', assistantText: '文档已创建' });
+    const lookup = (command, owner, args) => cli.invoke({ command, args, invocationId: crypto.randomUUID(), issuedAt: Date.now() },
+      { source: 'plugin:qq', conversationId: 'room3', senderId: owner ? 'qq-owner' : 'guest', local: false, owner: 'remote',
+        verifiedPrivateOwner: owner, memoryArchive: { platform: 'qq', scope: 'group', id: 'room3' } });
+    for (const name of ['memory.history', 'tools.history']) {
+      expect(JSON.stringify(await lookup(name, true, {}))).not.toContain('sculta');
+      expect(JSON.stringify(await lookup(name, false, { query: 'sculta' }))).not.toContain('sculta');
+      expect((await lookup(name, true, { query: 'sculta' })).text).toContain('sculta');
+    }
   } finally {
     desktop.dispose();
     scheduler.dispose();

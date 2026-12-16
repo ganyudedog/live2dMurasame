@@ -567,7 +567,7 @@ const eventTime = (block: EpisodeBlock) => block.occurredAt
   ?? (Date.parse(`${block.date}T${block.time.slice(0, 8)}+08:00`) || 0);
 const visibleArchives = (modelPath: string, source: JsonRecord): Array<MemoryArchive | null> => {
   const current = archiveOf(source.archive);
-  if (source.includePersonal !== true || current?.scope === 'group') return [current];
+  if (source.includePersonal !== true || (current?.scope === 'group' && source.ownerLookup !== true)) return [current];
   const episodesRoot = pathsFor(modelPath).episodesDir;
   const archives: Array<MemoryArchive | null> = current ? [current, null] : [null];
   if (!fs.existsSync(episodesRoot)) return archives;
@@ -664,7 +664,15 @@ export const recallModelMemoryEpisodes = (modelPath: string, query: unknown = {}
       if (key) seen.add(key);
       return true;
     })
-    .map(block => ({ ...block, origin: block.origin ?? identity ?? undefined }))).map((block) => ({
+    .map(block => {
+      const origin = block.origin ?? identity ?? undefined;
+      // Older settlement entries only stored the reply. Join by the archived ticket before ranking.
+      const toolContext = !block.toolContext && block.userText === '任务结算' && block.requestId
+        && typeof source.settlementContext === 'function'
+        ? source.settlementContext(identity, block.conversationId, block.sender?.id, block.requestId)
+        : block.toolContext;
+      return { ...block, origin, toolContext };
+    })).map((block) => ({
     ...block,
     searchText: speaker === 'user' ? block.userText : speaker === 'assistant' ? block.assistantText : `${block.userText}\n${block.assistantText}\n${block.toolContext ?? ''}`,
   })).filter((block) => block.searchText);

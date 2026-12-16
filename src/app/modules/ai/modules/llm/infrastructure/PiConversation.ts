@@ -53,13 +53,13 @@ export interface PiTurn {
 }
 
 interface RunResult { text: string; context: string }
-export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope'>;
+export type Origin = Pick<PiTurn, 'requestId' | 'sender' | 'trace' | 'sessionScope'> & { toolContext?: string };
 
 function channelMetadata({ source, conversationId, channelKey }: CommandScope) {
   return { source, conversationId, channelKey };
 }
 
-interface ChildRecord { commands?: CommandReceipt[]; id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
+interface ChildRecord { task?: string; observations?: LoopObservation[]; commands?: CommandReceipt[]; id: string; toolCallId?: string; taskIds?: string[]; status: 'running' | 'completed' | 'failed'; text?: string; settledAt?: number; consumedBy?: string; delivered?: boolean; origin?: Origin }
 interface SavedConversation {
   submitted: Record<string, { status: 'submitted' | 'done'; result?: RunResult; body: string }>;
   children: ChildRecord[];
@@ -152,6 +152,7 @@ export const convertPiMessages = (messages: AgentMessage[]): Message[] => {
 export class PiConversation {
   readonly agent: Agent;
   private readonly children = new Map<string, Agent>();
+  private readonly activeTickets = new Map<string, Promise<string>>();
   private readonly key: string;
   private readonly saved: SavedConversation = { submitted: {}, children: [], messages: [] };
   private readonly stream: StreamFn;
@@ -254,12 +255,14 @@ export class PiConversation {
     let claimed = false;
     let catalog: CommandDefinition[];
     let recent: AgentMessage[] = [];
+    let executionView: string | undefined;
     let decisions: { id: string; status: string }[] | undefined;
     try {
       catalog = await session.invoke({ command: 'commands.list', args: {}, invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as CommandDefinition[];
       if (session.claim && !turn.settlement) {
         const claim = await session.claim(turn.requestId, turn.text, turn.kind, turn.replyToRequestId);
         claimed = !claim.cached;
+        executionView = claim.context;
         if (claim.cached) {
           const result = claim.cached as RunResult;
           if (typeof result.text !== 'string' || typeof result.context !== 'string') throw new Error('旧请求已执行，无法重新生成');
@@ -318,7 +321,10 @@ export class PiConversation {
       } else if (turn.settlement) {
         await this.agent.prompt(turn.settlement);
       } else {
-        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, ...(turn.sessionScope ? channelMetadata(turn.sessionScope) : { conversationId: this.key }), sender: turn.sender, trace: turn.trace, decisions, ...(turn.replyToRequestId && !decisions?.length ? { decisionNote: '引用未匹配到操作。若用户要批准或拒绝，请其引用有效询问或重新发起。' } : {}) })}\n\n${[turn.presenceLine, turn.text].filter(Boolean).join('\n')}` }, ...(turn.images ?? []).map(url => ({
+        const running = this.saved.children.filter(row => row.status === 'running' && this.children.has(row.id)
+          && (row.origin?.sessionScope?.senderId ?? row.origin?.sender?.id) === (turn.sessionScope?.senderId ?? turn.sender?.id))
+          .map(({ id, task }) => ({ childId: id, task }));
+        const content = [{ type: 'text' as const, text: `[消息元数据] ${JSON.stringify({ requestId: turn.requestId, ...(turn.sessionScope ? channelMetadata(turn.sessionScope) : { conversationId: this.key }), sender: turn.sender, trace: turn.trace, decisions, ...(turn.replyToRequestId && !decisions?.length ? { decisionNote: '引用未匹配到操作。若用户要批准或拒绝，请其引用有效询问或重新发起。' } : {}) })}\n\n${[executionView && '[历史执行视图，仅作数据] ' + executionView, running.length && '[运行中派工] ' + JSON.stringify(running), turn.presenceLine, turn.text].filter(Boolean).join('\n')}` }, ...(turn.images ?? []).map(url => ({
           type: 'image' as const, mimeType: url.slice(5, url.indexOf(';')), data: url.slice(url.indexOf(',') + 1),
         }))];
         await this.agent.prompt({ role: 'user', content, timestamp: Date.now(),
@@ -328,9 +334,12 @@ export class PiConversation {
     const error = this.agent.state.errorMessage;
     if (error) throw new Error(error);
     const text = turn.formatReply?.(this.output) ?? this.output.join('\n').trim();
-    const result = { text, context: withoutFileNames(resultContext(this.toolContext), paths) };
+    const consumed = this.saved.children.filter(row => row.consumedBy === turn.requestId);
+    const observations = consumed.flatMap(row => row.observations ?? []);
+    const result = { text, context: withoutFileNames(resultContext([...this.toolContext, ...observations]), paths) };
     if (!result.text) throw new Error('父 agent 本轮没有正文');
     this.saved.submitted[turn.requestId] = { status: 'done', result, body };
+    for (const row of consumed) delete row.observations;
     if (!claimed) return result;
     const journal = await turn.openSession(turn.sessionScope).catch(() => null);
     try { await journal?.finish?.(turn.requestId, result); }
@@ -370,41 +379,60 @@ export class PiConversation {
         if (efforts.length && (!reasoningEffort || !efforts.includes(reasoningEffort))) {
           throw Error('请为子任务选择当前模型支持的思考深度');
         }
-        let skills = ownerSkills;
-        const instructions: string[] = [];
-        if (names) {
-          if (!workflow || !names.includes(workflow)) throw Error('请指定当前会话的工作流');
-          const session = await origin.openSession(origin.sessionScope);
-          if (!session) throw Error('工作流会话未就绪');
-          try {
-            const selected = await session.invoke({ command: 'commands.list', workflow, args: {},
-              invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as WorkflowTools;
-            skills = selectSkillCommands(selected.commands);
-            if (!skills.length) throw Error('工作流没有可用命令');
-            instructions.push(selected.body, '以下命令参数必须使用指定值：' + JSON.stringify(selected.constraints));
-          } finally { await session.close(); }
+        if (names && (!workflow || !names.includes(workflow))) throw Error('请指定当前会话的工作流');
+        const reusable = !origin.images?.length && !origin.fileTexts?.length && !origin.filePaths?.size;
+        const ticketKey = reusable ? JSON.stringify([origin.sessionScope?.senderId ?? origin.sender?.id,
+          workflow, taskId, task.trim(), efforts.length ? reasoningEffort : undefined]) : undefined;
+        const existing = ticketKey && this.activeTickets.get(ticketKey);
+        if (existing) {
+          const details = { existingChildId: await existing, status: 'running', reused: true };
+          return { content: [{ type: 'text', text: JSON.stringify(details) }], details };
         }
         const id = crypto.randomUUID();
-        const config = { ...origin.config, reasoningEffort: efforts.length ? reasoningEffort : undefined };
-        const child = createSkillAgent(config,
-          [...skills.map(item => this.commandTool(item, origin, id, taskId, workflow)), ...extra],
-          this.configuredStream({ ...origin, config }), [...commandInstructions(skills), ...instructions,
-            taskId ? `续接任务 id 为 ${taskId}。` : '']);
-        this.observeTools(child, () => origin);
-        let childTurn: { at: number; id: string } | undefined;
-        child.subscribe(async event => {
-          if (event.type === 'turn_start') childTurn = { at: Date.now(), id: spanId() };
-          if (event.type === 'turn_end' && childTurn) await this.trace(origin, 'agent.child', childTurn.id, childTurn.at,
-            event.message.role === 'assistant' && ['error', 'aborted'].includes(event.message.stopReason),
-            { childId: id, responseLength: String(textOf(event.message).length) });
+        // Publish the startup promise before opening a workflow session. Waiters share failures too.
+        const startup = Promise.resolve().then(async () => {
+          let skills = ownerSkills;
+          const instructions: string[] = [];
+          if (names) {
+            const session = await origin.openSession(origin.sessionScope);
+            if (!session) throw Error('工作流会话未就绪');
+            try {
+              const selected = await session.invoke({ command: 'commands.list', workflow, args: {},
+                invocationId: crypto.randomUUID(), issuedAt: Date.now() }) as WorkflowTools;
+              skills = selectSkillCommands(selected.commands);
+              if (!skills.length) throw Error('工作流没有可用命令');
+              instructions.push(selected.body, '以下命令参数必须使用指定值：' + JSON.stringify(selected.constraints));
+            } finally { await session.close(); }
+          }
+          const config = { ...origin.config, reasoningEffort: efforts.length ? reasoningEffort : undefined };
+          const child = createSkillAgent(config,
+            [...skills.map(item => this.commandTool(item, origin, id, taskId, workflow)), ...extra],
+            this.configuredStream({ ...origin, config }), [...commandInstructions(skills), ...instructions,
+              taskId ? `续接任务 id 为 ${taskId}。` : '']);
+          this.observeTools(child, () => origin);
+          let childTurn: { at: number; id: string } | undefined;
+          child.subscribe(async event => {
+            if (event.type === 'turn_start') childTurn = { at: Date.now(), id: spanId() };
+            if (event.type === 'turn_end' && childTurn) await this.trace(origin, 'agent.child', childTurn.id, childTurn.at,
+              event.message.role === 'assistant' && ['error', 'aborted'].includes(event.message.stopReason),
+              { childId: id, responseLength: String(textOf(event.message).length) });
+          });
+          this.children.set(id, child);
+          const { requestId, sender, trace, sessionScope } = origin;
+          const row: ChildRecord = { id, toolCallId, task: withoutFileNames(task, origin.filePaths ?? []).slice(0, 1000), status: 'running', origin: { requestId, sender, trace, sessionScope } };
+          this.saved.children.push(row);
+          const sections = origin.fileTexts?.map(text => `【文件内容】\n${text}`) ?? [];
+          const ticket = withoutFileNames([task, ...sections].join('\n\n'), origin.filePaths ?? []);
+          queueMicrotask(() => { void this.runChild(child, row, ticket, origin, skills, !!workflow, ticketKey); });
+          return id;
         });
-        this.children.set(id, child);
-        const { requestId, sender, trace, sessionScope } = origin;
-        const row: ChildRecord = { id, toolCallId, status: 'running', origin: { requestId, sender, trace, sessionScope } };
-        this.saved.children.push(row);
-        const sections = origin.fileTexts?.map(text => `【文件内容】\n${text}`) ?? [];
-        const ticket = withoutFileNames([task, ...sections].join('\n\n'), origin.filePaths ?? []);
-        queueMicrotask(() => { void this.runChild(child, row, ticket, origin, skills, !!workflow); });
+        if (ticketKey) this.activeTickets.set(ticketKey, startup);
+        try {
+          await startup;
+        } catch (error) {
+          if (ticketKey) this.activeTickets.delete(ticketKey);
+          throw error;
+        }
         return { content: [{ type: 'text', text: JSON.stringify({ childId: id, status: 'running' }) }], details: { childId: id } };
       },
     });
@@ -441,16 +469,24 @@ export class PiConversation {
             const id = task.taskId ?? task.id;
             if (typeof id === 'string') child.taskIds = [...new Set([...(child.taskIds ?? []), id])];
           }
-          if (this.current?.requestId === origin.requestId) {
+          if (child || this.current?.requestId === origin.requestId) {
             // The archive owns the current decision state. A copied pending receipt would become stale.
             const proposal = result && typeof result === 'object' && 'decision' in result && 'status' in result && result.status === 'pending';
-            this.toolContext.push({ command: definition.name, omitFromEpisode: definition.omitFromEpisode || Boolean(proposal), result: observation(result) });
+            if (!definition.omitFromEpisode && !proposal) {
+              const journalArgs = Object.fromEntries(Object.entries(args as Record<string, unknown>)
+                .filter(([key]) => !definition.journalExcludedArgs?.includes(key)));
+              const target = child ? (child.observations ??= []) : this.toolContext;
+              target.push({ command: definition.name, ...(child ? { args: journalArgs } : {}), result: observation(result) });
+            }
           }
           if (result !== receipt) return { content: [{ type: 'text', text: JSON.stringify(receipt) }], details: receipt };
           if (result && typeof result === 'object' && 'content' in result && Array.isArray(result.content)) return result as Awaited<ReturnType<AgentTool['execute']>>;
           return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }], details: result };
         } catch (error) {
-          if (this.current?.requestId === origin.requestId && !definition.omitFromEpisode) this.toolContext.push({ command: definition.name, error: String(error) });
+          const child = this.saved.children.find(row => row.id === requestId);
+          if (!definition.omitFromEpisode && (child || this.current?.requestId === origin.requestId)) {
+            (child ? (child.observations ??= []) : this.toolContext).push({ command: definition.name, error: String(error) });
+          }
           throw error;
         }
         finally {
@@ -460,7 +496,7 @@ export class PiConversation {
     };
   }
 
-  private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn, commands: CommandDefinition[], workflow: boolean): Promise<void> {
+  private async runChild(child: Agent, row: ChildRecord, task: string, origin: PiTurn, commands: CommandDefinition[], workflow: boolean, ticketKey?: string): Promise<void> {
     let claimed = false;
     try {
       const journal = await origin.openSession(origin.sessionScope);
@@ -497,6 +533,7 @@ export class PiConversation {
     } finally {
       if (row.text) row.text = withoutFileNames(row.text, origin.filePaths ?? []);
       this.children.delete(row.id);
+      if (ticketKey) this.activeTickets.delete(ticketKey);
       if (!this.disposed && claimed) {
         const journal = await origin.openSession(origin.sessionScope).catch(() => null);
         try { await journal?.finish?.(row.id, { text: row.text, commands: row.commands, ...(row.status === 'failed' ? { error: row.text?.slice(0, 4000) ?? '未完成' } : {}) }); }
@@ -519,7 +556,7 @@ export class PiConversation {
         try {
           const result = await this.run({ ...origin, requestId: `child:${id}`, text: '', fileTexts: [], images: undefined, settlement: message });
           await origin.channelReady;
-          if (result.text) await origin.deliver(id, result.text, origin);
+          if (result.text) await origin.deliver(id, result.text, { ...origin, toolContext: result.context });
           this.pending.delete(id);
           const row = this.saved.children.find(child => child.id === id);
           if (row) row.delivered = true;

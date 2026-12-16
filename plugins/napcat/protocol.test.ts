@@ -13,13 +13,20 @@ const text = (text: string) => ({ type: 'text', data: { text } });
 const at = (qq: number | string) => ({ type: 'at', data: { qq } });
 const reply = { type: 'reply', data: { id: -11 } },
   face = { type: 'face', data: { id: 123 } };
+it('retains the order of adjacent self and person mentions without changing the sender', () => {
+  for (const [first, second, prefix] of [[10001, 40004, '@[机器人自己]@40004(user_id=40004)'],
+    [40004, 10001, '@40004(user_id=40004)@[机器人自己]']] as const) {
+    expect(readMessage({ ...event, message: [at(first), at(second), text('认识吗')] }, [], []))
+      .toMatchObject({ text: prefix + '认识吗', sender: { id: '20002' }, mentions: [{ id: '40004' }] });
+  }
+});
 it('reads segments with separate sender, mentions, quote and face', () => {
   expect(
     readMessage({ ...event, message: [reply, at(10001), text('你好'), at(40004), face] }, [], []),
   ).toMatchObject({
     sender: { id: '20002', displayName: '发言人' },
     mentions: [{ id: '40004' }],
-    text: '你好@40004(user_id=40004)[表情 123]',
+    text: '@[机器人自己]你好@40004(user_id=40004)[表情 123]',
     replyId: '-11',
   });
   expect(readQuote({ sender: { user_id: 50005 }, message: [text('原话')] }, '10001')).toMatchObject({

@@ -24,6 +24,7 @@ export const composeQqTurn = (input: QqTurnInput): { text: string; systemPrompt:
     systemPrompt: [composeSystemPrompt(input.scenePrompt, { address, relationship, shared: isOwner, ownerRelationship: input.ownerRelationship }),
       input.sceneKey === 'private' ? '[当前会话]\n这是 QQ 私聊。对方的身份、称呼和关系以本轮人物档案为准，不因私聊而默认对方是主人或提高亲密程度。' : '',
       recallProfiles(input), ownerAddressPrompt(input),
+      input.text.includes('@[机器人自己]') && '消息中的 @[机器人自己] 指你，其他 @ 是独立的人。按原顺序和语义判断说话对象，不能把连续 @ 的人合并或把他人的话当成自己的话。',
       input.sender && [
         '[本轮发言人身份]',
         JSON.stringify({ id: input.sender.id, address, isOwner }),

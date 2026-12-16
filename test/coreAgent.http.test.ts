@@ -292,6 +292,11 @@ describe('Pi core HTTP tool calls and parent replies', () => {
     release.resolve();
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.any(String), status === 'completed' ? '父确认结果' : '父说明执行失败', expect.objectContaining({ requestId: 'dispatch' }), expect.objectContaining({ sentences: expect.any(Array) })), { timeout: 8000 });
     expect(JSON.stringify(deliver.mock.calls)).not.toContain('子结算事实');
+    if (status === 'completed') {
+      expect(deliver).toHaveBeenCalledWith(expect.any(String), '父确认结果',
+        expect.objectContaining({ toolContext: expect.stringContaining('今年 TGA 获奖游戏') }), expect.anything());
+      expect(result.context).not.toContain('今年 TGA 获奖游戏');
+    }
     expect(http.errors).toEqual([]);
     conversation.dispose();
   });

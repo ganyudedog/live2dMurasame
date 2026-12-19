@@ -446,6 +446,11 @@ declare global {
     listPlugins?: () => Promise<RuntimePluginEntry[]>;
     /** 用系统默认浏览器打开 http(s) 链接；主进程拒绝其他协议时返回 false。 */
     openExternal?: (url: string) => Promise<boolean>;
+    /** 通过主进程安全读取本轮上传附件或授权目录内的文档正文。 */
+    readTurnFile?: (
+      file: import('../../shared/ai/turnFiles.js').TurnFile,
+      scope: { source: string; isOwner?: boolean },
+    ) => Promise<import('../../shared/ai/turnFiles.js').FileResult>;
   }
 
   interface PetTtsDiagnosticsAPI {

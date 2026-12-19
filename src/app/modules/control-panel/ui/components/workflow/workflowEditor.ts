@@ -1,6 +1,9 @@
-export type SkillKind = 'workflow' | 'flow';
-export type SkillEntry = { key: string; flow?: boolean; issue?: string; summary?: string };
-export type SkillPreview = { flow?: boolean; name?: string; issue?: string; body: string; description?: string; channels?: string[];
+import { stringify } from 'yaml';
+
+export type SkillKind = 'workflow' | 'flow' | 'knowledge';
+export type SkillEntry = { key: string; kind?: SkillKind; flow?: boolean; issue?: string; summary?: string };
+export type SkillPreview = { kind?: SkillKind; flow?: boolean; name?: string; issue?: string; body: string; description?: string;
+  aliases?: string[]; channels?: string[];
   mount?: { command: string; execute: boolean }[]; missing?: string[];
   commands?: string[]; constraints?: Record<string, Record<string, unknown>> };
 export type Capability = { name: string; description: string };
@@ -19,7 +22,44 @@ declare global {
   }
 }
 
-export const kindOf = (entry: Pick<SkillEntry, 'flow'>): SkillKind => entry.flow ? 'flow' : 'workflow';
+export const kindOf = (entry: Pick<SkillEntry, 'kind' | 'flow'>): SkillKind =>
+  entry.kind ?? (entry.flow ? 'flow' : 'workflow');
+
+const RESERVED_WIN_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function deriveKnowledgeName(fileName?: string): string {
+  if (!fileName) return 'imported-knowledge';
+  const base = fileName.replace(/\.[^.]+$/, '').trim();
+  const normalized = base.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+  if (!normalized || RESERVED_WIN_NAME.test(normalized)) return 'imported-knowledge';
+  return normalized;
+}
+
+function deriveKnowledgeDescription(body: string, fallbackName: string): string {
+  for (const line of body.split(/\r?\n/)) {
+    const clean = line.replace(/^#{1,6}\s*/, '').trim();
+    if (clean) return clean.slice(0, 200);
+  }
+  return fallbackName;
+}
+
+/** Auto-wrap plain Markdown files imported into the Knowledge tab to match CLI `kb.import` behavior. */
+export function wrapPlainKnowledgeMarkdown(body: string, fileName?: string): { name: string; source: string } {
+  const trimmed = body.trim();
+  const name = deriveKnowledgeName(fileName);
+  const description = deriveKnowledgeDescription(trimmed, name);
+  const header = stringify({
+    kind: 'knowledge',
+    name,
+    description,
+    aliases: [],
+    scope: { channels: [] },
+  });
+  return {
+    name,
+    source: `---\n${header}---\n${trimmed}\n`,
+  };
+}
 
 export const KIND_META = {
   workflow: {
@@ -37,6 +77,14 @@ export const KIND_META = {
     namePlaceholder: '流程名称',
     sourcePlaceholder: '描述挂载哪些命令、执行前要注意什么，再点「Agent 校验纠正」生成；也可以粘贴现成的 SKILL.md。',
     template: '---\nname: \nmount:\n  - command: \n    execute: false\n---\n在这里写命令命中时的操作说明。\n',
+  },
+  knowledge: {
+    label: '知识库',
+    caption: '个人项目与资料沉淀',
+    intro: '知识库保存个人负责的项目、背景资料与对接口径，消息进入对话前自动检索并按会话范围隔离；也可由子 agent 直接增删查改。',
+    namePlaceholder: '知识库名称',
+    sourcePlaceholder: '直接贴入项目介绍、个人职责或对接口径，再点「Agent 校验纠正」补全为规范 SKILL.md；也可以粘贴现成文档。',
+    template: '---\nkind: knowledge\nname: \ndescription: \naliases: []\nscope:\n  channels: []\n---\n在这里写该主题的核心事实、负责范围或对接口径。\n',
   },
 } as const;
 
@@ -58,4 +106,21 @@ mount:
     execute: false
 ---
 提交评审前先检查改动并确认问题。`,
+  knowledge: `你是个人知识库编辑助手。${commonPrompt}
+知识库用于保存个人负责的项目、职责背景、对外口径和常用资料，不授予命令权限，禁止生成 commands、constraints 或 mount 字段。
+前言严格包含 kind: knowledge、name、description（一句话概括该主题，便于目录匹配）、aliases（可选字符串数组，提取项目简称、代号或高频关键词）、scope: {channels: [...]}。
+scope.channels 默认留空 []（仅主人可见，含桌面、私聊及主人在群聊发言）；只有用户明确要求对特定会话开放时填入带来源前缀的 "<source>:<conversationId>"，明确要求所有已授权渠道可见时填 ["*"]；禁止猜测会话 ID、省略来源前缀或擅自扩大可见范围。
+正文保留用户提供的所有关键事实，按清晰的 Markdown 标题分节（# / ##），便于检索与摘录。示例：
+---
+kind: knowledge
+name: project-alpha
+description: Alpha 订单中台架构、我的职责与对外对接说明
+aliases:
+  - Alpha
+  - 订单中台
+scope:
+  channels: []
+---
+# 核心职责
+负责核心架构设计与跨团队接口对接。`,
 };

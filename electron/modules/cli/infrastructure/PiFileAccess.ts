@@ -38,14 +38,16 @@ export class PiFileAccess {
   }
 
   /** Enumerate only accessible entries, never descend into protected or linked directories. */
-  *files(input: string): Generator<string> {
+  *files(input: string, include: (file: string) => boolean, descend: (name: string) => boolean): Generator<string> {
     const target = this.check(input);
-    if (!fs.statSync(target).isDirectory()) { yield target; return; }
+    if (!fs.statSync(target).isDirectory()) { if (include(target)) yield target; return; }
     const pending = [target];
     while (pending.length) {
       const directory = pending.pop()!;
+      this.check(directory);
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
         const file = path.join(directory, entry.name);
+        if (entry.isDirectory() ? !descend(entry.name) : !entry.isFile() || !include(file)) continue;
         try { this.check(file); } catch { continue; }
         if (entry.isDirectory()) pending.push(file);
         else if (entry.isFile()) yield file;

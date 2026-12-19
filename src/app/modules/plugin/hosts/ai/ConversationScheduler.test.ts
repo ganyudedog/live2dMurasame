@@ -12,6 +12,20 @@ const options = (mode: 'queue' | 'interrupt' | 'concurrent' = 'queue'): Conversa
 };
 
 describe('ConversationScheduler', () => {
+  it('remembers a terminal rejection on the first delivery without resending the generated reply', async () => {
+    const host = new ConversationScheduler(async (_, __, context) => context.emit({ text: '完成', status: 'done' }));
+    const deliverReport = vi.fn(async () => 'rejected' as const);
+    host.openChannel({ ...options(), deliverReport });
+    const report = { id: 'report', taskId: 'task', requestId: 'original', conversationId: 'conversation', text: '结果', status: 'completed' };
+    try {
+      await host.deliverReport('test', 'conversation', report);
+      await vi.waitFor(() => expect(deliverReport).toHaveBeenCalledOnce());
+      expect(await host.deliverReport('test', 'conversation', report)).toBe('rejected');
+      expect(host['processingReports'].size).toBe(0);
+      expect(deliverReport).toHaveBeenCalledOnce();
+    } finally { host.dispose(); }
+  });
+
   it.each(['queued', 'running', 'needs_approval', 'unknown'])('keeps %s reports out of inbox', async status => {
     const execute = vi.fn(async () => {});
     const host = new ConversationScheduler(execute);

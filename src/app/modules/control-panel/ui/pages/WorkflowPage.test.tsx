@@ -40,9 +40,9 @@ async function mount() {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')!.set!.call(el, value);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     }),
-    upload: async (text: string) => {
+    upload: async (text: string, name = 'import.md') => {
       const file = host.querySelector('input[type=file]')!;
-      Object.defineProperty(file, 'files', { configurable: true, value: [{ size: text.length, text: async () => text }] });
+      Object.defineProperty(file, 'files', { configurable: true, value: [{ name, size: text.length, text: async () => text }] });
       await act(async () => { file.dispatchEvent(new Event('change', { bubbles: true })); });
     },
     unmount: () => act(async () => root.unmount()),
@@ -145,5 +145,88 @@ it('asks before importing a file of the other kind and never opens it under the 
   await page.settle();
   expect(page.host.querySelector('[role=tab][aria-selected=true]')?.textContent).toContain('流程 Skill');
   expect((page.host.querySelector('[aria-label="流程名称"]') as HTMLInputElement).value).toBe('review');
+  await page.unmount();
+});
+
+it('creates personal knowledge entries with agent completion and lays out tab label and count on opposite sides', async () => {
+  const name = 'project-alpha';
+  const source = '---\nkind: knowledge\nname: project-alpha\ndescription: Alpha 项目说明\naliases: [Alpha, 订单中台]\nscope: {channels: []}\n---\n# 架构\n负责中台研发。';
+  let saved = '';
+  const saves: Op[] = [];
+  vi.stubGlobal('workflowEditor', async (op: Op) => {
+    if (op.action === 'list') return saved ? [{ key: name, kind: 'knowledge', summary: 'Alpha 项目说明' }] : [];
+    if (op.action === 'capabilities') return [];
+    if (op.action === 'read') return saved;
+    if (op.action === 'save') { saved = op.source; saves.push(op); }
+    if (!op.source.startsWith('---')) return { kind: 'knowledge', flow: false, issue: '缺少前言', body: op.source };
+    return {
+      kind: 'knowledge',
+      flow: false,
+      name,
+      description: 'Alpha 项目说明',
+      aliases: ['Alpha', '订单中台'],
+      channels: [],
+      body: '# 架构\n负责中台研发。',
+    };
+  });
+  const model = vi.mocked(requestStructuredLLM);
+  model.mockResolvedValue({ rawText: JSON.stringify({ source }) } as Awaited<ReturnType<typeof requestStructuredLLM>>);
+
+  const page = await mount();
+  const tabs = Array.from(page.host.querySelectorAll<HTMLElement>('[role=tablist][aria-label="类型"] [role=tab]'));
+  expect(tabs).toHaveLength(3);
+  for (const tab of tabs) expect(tab.className).toContain('justify-between');
+
+  await page.click('知识库', 'tab');
+  await page.click('新建知识库');
+  await page.input('知识库名称', name);
+  await page.input('知识库源码', '我负责 Alpha 订单中台研发');
+  await page.click('Agent 校验纠正');
+  const request = model.mock.calls.at(-1)![1];
+  expect(request.systemPrompt).toContain('kind: knowledge');
+  expect(request.systemPrompt).not.toContain('commands: [');
+  expect(JSON.parse(request.userPrompt)).toMatchObject({ kind: 'knowledge', name, source: '我负责 Alpha 订单中台研发' });
+  await page.settle();
+  expect(page.host.textContent).toContain('检索别名');
+  expect(page.host.textContent).toContain('订单中台');
+  expect(page.host.textContent).toContain('仅主人可见');
+  expect(saved).toBe('');
+  await page.click('保存');
+  expect(saves).toMatchObject([{ kind: 'knowledge', key: name, source, previous: null }]);
+  await page.unmount();
+});
+
+it('auto-wraps plain Markdown files imported into the knowledge tab so owners can save directly', async () => {
+  const saves: Op[] = [];
+  vi.stubGlobal('workflowEditor', async (op: Op) => {
+    if (op.action === 'list' || op.action === 'capabilities') return [];
+    if (op.action === 'save') saves.push(op);
+    if (op.action === 'read') return saves.at(-1)?.source ?? '';
+    if (op.source.includes('kind: knowledge')) {
+      return {
+        kind: 'knowledge',
+        flow: false,
+        name: 'release-guide',
+        description: '发布流程',
+        aliases: [],
+        channels: [],
+        body: '# 发布流程\n每周三封板。',
+      };
+    }
+    return { kind: op.kind ?? 'workflow', flow: false, issue: '缺少前言', body: op.source };
+  });
+
+  const page = await mount();
+  await page.click('知识库', 'tab');
+  await page.upload('# 发布流程\n每周三封板。', 'release-guide.md');
+  await page.settle();
+  expect((page.host.querySelector('[aria-label="知识库名称"]') as HTMLInputElement).value).toBe('release-guide');
+  expect(page.host.textContent).toContain('仅主人可见');
+  expect(requestStructuredLLM).not.toHaveBeenCalled();
+  await page.click('保存');
+  expect(saves).toHaveLength(1);
+  expect(saves[0]).toMatchObject({ kind: 'knowledge', key: 'release-guide', previous: null });
+  expect(saves[0].source).toContain('kind: knowledge');
+  expect(saves[0].source).toContain('description: 发布流程');
   await page.unmount();
 });

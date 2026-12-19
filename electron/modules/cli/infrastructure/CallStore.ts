@@ -25,6 +25,9 @@ export interface CliLedger {
   calls: Record<string, CallRecord>;
 }
 
+const DEFAULT_MAX_BYTES = 512 * 1024;
+const COLLECT_TTL_MS = 24 * 60 * 60 * 1000;
+
 const emptyLedger = (): CliLedger => ({
   version: 1,
   calls: {},
@@ -41,10 +44,12 @@ const isLedger = (value: unknown): value is CliLedger => {
 /** Small single-writer ledger. Atomic replacement; corrupt data fails closed. */
 export class CallStore {
   readonly file: string;
+  readonly maxBytes: number;
   data: CliLedger;
 
-  constructor(file: string) {
+  constructor(file: string, maxBytes = DEFAULT_MAX_BYTES) {
     this.file = file;
+    this.maxBytes = maxBytes;
     try {
       const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!isLedger(parsed)) throw new Error('Invalid CLI ledger');
@@ -63,16 +68,64 @@ export class CallStore {
     return keys.find(key => this.data.calls[key]) ?? keys[0];
   }
 
-  save(): void {
+  /**
+   * Compact ledger by byte size only (no time-based expiry, no cross-invocationId dedup):
+   * Tier 1: non-workflow terminal calls (done / failed / not-executed, including skill receipts), oldest first.
+   * Tier 2: completed non-active workflow records without pending decision links, oldest first.
+   * Reserved records and decisionKeys targets are always preserved.
+   * Uses exact per-entry UTF-8 byte accounting to avoid O(N^2) repeated JSON.stringify.
+   */
+  compact(): string {
+    const serialized = JSON.stringify(this.data);
+    let totalBytes = Buffer.byteLength(serialized);
+    if (totalBytes <= this.maxBytes) return serialized;
+
+    const protectedKeys = new Set<string>();
+    for (const call of Object.values(this.data.calls)) {
+      for (const decisionKey of call.decisionKeys ?? []) protectedKeys.add(decisionKey);
+    }
+
+    const candidates: Array<{ key: string; tier: number; issuedAt: number }> = [];
+    for (const [key, call] of Object.entries(this.data.calls)) {
+      if (call.state === 'reserved' || protectedKeys.has(key)) continue;
+      if (key.startsWith('workflow:')) {
+        if (call.decisionKeys?.length) continue;
+        candidates.push({ key, tier: 2, issuedAt: call.issuedAt });
+      } else {
+        candidates.push({ key, tier: 1, issuedAt: call.issuedAt });
+      }
+    }
+    candidates.sort((a, b) => a.tier - b.tier || a.issuedAt - b.issuedAt);
+
+    let remaining = Object.keys(this.data.calls).length;
+    for (const candidate of candidates) {
+      if (totalBytes <= this.maxBytes) break;
+      const call = this.data.calls[candidate.key];
+      if (!call) continue;
+      // Exact JSON property byte contribution: "key":value plus comma separator (if not the sole remaining key).
+      const entryBytes = Buffer.byteLength(JSON.stringify(candidate.key)) + 1 + Buffer.byteLength(JSON.stringify(call)) + (remaining > 1 ? 1 : 0);
+      delete this.data.calls[candidate.key];
+      remaining -= 1;
+      totalBytes -= entryBytes;
+    }
+
+    return JSON.stringify(this.data);
+  }
+
+  private write(serialized: string): void {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const temp = `${this.file}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(this.data), { mode: 0o600 });
+    fs.writeFileSync(temp, serialized, { mode: 0o600 });
     fs.renameSync(temp, this.file);
+  }
+
+  save(): void {
+    this.write(this.compact());
   }
 
   collect(now = Date.now()): void {
     for (const [key, call] of Object.entries(this.data.calls)) {
-      if (now - call.issuedAt > 24 * 60 * 60 * 1000) delete this.data.calls[key];
+      if (now - call.issuedAt > COLLECT_TTL_MS) delete this.data.calls[key];
     }
     this.save();
   }

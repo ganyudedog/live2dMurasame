@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { BookOpenText, CodeXml, Eye, FileUp, LayoutTemplate, Plus, Save, Sparkles, Trash2, Undo2, Workflow } from 'lucide-react';
+import { BookMarked, BookOpenText, CodeXml, Eye, FileUp, LayoutTemplate, Plus, Save, Sparkles, Trash2, Undo2, Workflow } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { requestStructuredLLM } from '@app/modules/ai/modules/llm/infrastructure/llmClient';
 import type { ChatConfig } from '@app/shared/state-bus/sharedStateTypes';
@@ -12,13 +12,14 @@ import { Input } from '../components/common/basic/FormControls';
 import { SegmentedTabs } from '../components/common/basic/SegmentedTabs';
 import { SkillList } from '../components/workflow/SkillList';
 import { SkillPreview } from '../components/workflow/SkillPreview';
-import { AGENT_PROMPTS, KIND_META, kindOf, type Capability, type SkillEntry, type SkillKind,
+import { AGENT_PROMPTS, KIND_META, kindOf, wrapPlainKnowledgeMarkdown, type Capability, type SkillEntry, type SkillKind,
   type SkillPreview as Preview } from '../components/workflow/workflowEditor';
 
 /** 打开中的文件；previous 为 null 表示尚未保存过，名称仍可修改。 */
 type Doc = { key: string; source: string; previous: string | null };
 
-const KIND_ICONS: Record<SkillKind, ReactNode> = { workflow: <Workflow />, flow: <BookOpenText /> };
+const KIND_ICONS: Record<SkillKind, ReactNode> = { workflow: <Workflow />, flow: <BookOpenText />, knowledge: <BookMarked /> };
+const SKILL_KINDS: readonly SkillKind[] = ['workflow', 'flow', 'knowledge'];
 const MODES = [{ key: 'preview', label: '预览', icon: <Eye /> }, { key: 'source', label: '源码', icon: <CodeXml /> }] as const;
 
 export default function WorkflowPage({ config }: { config: ChatConfig }) {
@@ -46,9 +47,13 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
   const dirty = doc !== null && (source !== (previous ?? '') || (previous === null && Boolean(key)));
   const preview = inspection && inspection.kind === kind && inspection.key === key && inspection.source === source
     && inspection.revision === revision ? inspection.result : undefined;
-  const flow = kind === 'flow';
+  const strictKind = kind === 'flow' || kind === 'knowledge';
   const listed = items.filter(row => kindOf(row) === kind);
-  const counts = { workflow: items.filter(row => !row.flow).length, flow: items.filter(row => row.flow).length };
+  const counts: Record<SkillKind, number> = {
+    workflow: items.filter(row => kindOf(row) === 'workflow').length,
+    flow: items.filter(row => kindOf(row) === 'flow').length,
+    knowledge: items.filter(row => kindOf(row) === 'knowledge').length,
+  };
   const report = (error: unknown) => toast.error(error instanceof Error ? error.message : String(error));
   const confirmLeave = () => !dirty || window.confirm('放弃未保存的修改？');
 
@@ -124,12 +129,21 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
     const text = await selected.text();
     const check = await window.workflowEditor({ action: 'inspect', source: text });
     // 只有能认出类型时才提示切换；纯文字描述按当前类型作为草稿打开。
-    const detected: SkillKind | null = check.flow ? 'flow' : check.commands ? 'workflow' : null;
+    const detected: SkillKind | null = check.flow ? 'flow'
+      : check.commands ? 'workflow'
+        : check.kind === 'knowledge' ? 'knowledge'
+          : null;
+    const targetKind = detected ?? kind;
     if (detected && detected !== kind) {
       const label = KIND_META[detected].label;
       if (!window.confirm(`这个文件是${label}，不能作为${meta.label}导入。切换到「${label}」导入吗？`)) return;
       setKind(detected);
       setFilter('');
+    }
+    if (!detected && targetKind === 'knowledge' && text.trim()) {
+      const wrapped = wrapPlainKnowledgeMarkdown(text, selected.name);
+      open({ key: wrapped.name, source: wrapped.source, previous: null });
+      return;
     }
     open({ key: check.name ?? '', source: text, previous: null });
   }
@@ -152,7 +166,7 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
     if (typeof data?.source !== 'string' || !data.source.trim()) throw Error('模型未返回可用的 SKILL.md');
     const check = await window.workflowEditor({ action: 'inspect', kind, source: data.source, key: key || undefined });
     if (check.issue) throw Error(check.issue);
-    if (!!check.flow !== flow) throw Error(`模型返回的不是${meta.label}`);
+    if (kindOf(check) !== kind) throw Error(`模型返回的不是${meta.label}`);
     const before = { source, key };
     edit({ source: data.source, key: key || check.name || '' });
     setMode('preview');
@@ -164,12 +178,13 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
     const name = key || preview?.name;
     if (!name) throw Error('请填写名称');
     const check = await window.workflowEditor({ action: 'inspect', kind, key: name, source });
-    if (flow && (!check.flow || check.issue)) throw Error(check.issue || '流程前言必须包含 mount');
+    if (kind === 'flow' && (kindOf(check) !== 'flow' || check.issue)) throw Error(check.issue || '流程前言必须包含 mount');
+    if (kind === 'knowledge' && (kindOf(check) !== 'knowledge' || check.issue)) throw Error(check.issue || '知识库前言必须包含 kind: knowledge');
     if (check.issue && previous !== null && !window.confirm('保存草稿后，该工作流将暂停使用。继续保存？')) return;
     const result = await window.workflowEditor({ action: 'save', kind, key: name, source, previous });
     open({ key: name, source, previous: source });
     setRevision(value => value + 1);
-    toast.success(result.issue ? '草稿已保存' : flow ? '流程已保存' : '工作流已保存');
+    toast.success(result.issue ? '草稿已保存' : `${meta.label}已保存`);
   }
 
   function remove() {
@@ -195,15 +210,15 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
     </div>
   </section>;
 
-  return <Page title="工作流与流程" fill
-    description="工作流把命令授权给会话；流程 Skill 只在命令命中时提供操作说明，不授予权限。两者分开创建、分开导入。">
+  return <Page title="技能与知识库" fill
+    description="工作流授权会话使用命令；流程 Skill 在命令命中时提供说明；知识库沉淀个人项目与资料，对话前自动检索并按范围可见。">
     <input hidden ref={file} type="file" accept=".md,.markdown,.txt" onChange={event => {
       const selected = event.target.files?.[0];
       event.target.value = '';
       if (selected) void run(() => importFile(selected));
     }} />
-    <div className="max-w-xl shrink-0">
-      <SegmentedTabs label="类型" value={kind} onChange={switchKind} items={(['workflow', 'flow'] as const).map(item => ({
+    <div className="max-w-3xl shrink-0">
+      <SegmentedTabs label="类型" value={kind} onChange={switchKind} items={SKILL_KINDS.map(item => ({
         key: item, label: KIND_META[item].label, caption: KIND_META[item].caption, icon: KIND_ICONS[item], count: counts[item],
       }))} />
     </div>
@@ -254,7 +269,7 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
           </Notice> : null}
         </div>}
         {mode === 'source'
-          ? <textarea disabled={busy} spellCheck={false} aria-label={flow ? '流程源码' : '工作流源码'} value={source}
+          ? <textarea disabled={busy} spellCheck={false} aria-label={kind === 'flow' ? '流程源码' : kind === 'knowledge' ? '知识库源码' : '工作流源码'} value={source}
             placeholder={meta.sourcePlaceholder}
             onChange={event => { edit({ source: event.target.value }); setHistory([]); setQuestion(''); setAnswer(''); }}
             className="ui-scroll min-h-24 flex-1 resize-none bg-transparent px-4 py-3 font-mono text-xs leading-6 outline-none
@@ -286,8 +301,8 @@ export default function WorkflowPage({ config }: { config: ChatConfig }) {
             <Sparkles />{question ? '继续分析' : <><span className="hidden @lg:inline">Agent </span>校验纠正</>}
           </Button>
           <Button variant="primary" onClick={() => void run(save)}
-            disabled={busy || !dirty || !source.trim() || !preview || (flow && (!preview.flow || !!preview.issue))}>
-            <Save />{preview?.issue && !flow ? '保存草稿' : '保存'}
+            disabled={busy || !dirty || !source.trim() || !preview || (strictKind && (kindOf(preview) !== kind || !!preview.issue))}>
+            <Save />{preview?.issue && !strictKind ? '保存草稿' : '保存'}
           </Button>
         </footer>
       </section>}

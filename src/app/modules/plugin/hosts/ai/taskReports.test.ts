@@ -14,7 +14,7 @@ it('replays only terminal reports and marks accepted only after channel acceptan
     id: status, taskId: 'task', dispatchId: 'original-child', status, requestId: 'origin', source: 'plugin:test', channelKey: 'channel', conversationId: 'room', detail: status,
   }));
   records.set('reports', reports);
-  const deliverReport = vi.fn(async () => 'pending' as 'pending' | { accepted: true });
+  const deliverReport = vi.fn(async () => 'pending' as 'pending' | 'rejected' | { accepted: true });
   const desktop = { submitInboxItem: vi.fn(), onTextResponse: vi.fn() };
   let stop = receiveTaskReports({ deliverReport } as never, desktop as never, log as never);
   await vi.waitFor(() => expect(deliverReport).toHaveBeenCalledTimes(2));
@@ -22,10 +22,11 @@ it('replays only terminal reports and marks accepted only after channel acceptan
     expect.objectContaining({ status: 'completed', dispatchId: 'original-child' }), expect.objectContaining({ status: 'failed', dispatchId: 'original-child' }),
   ]);
   expect(records.has('accepted.completed')).toBe(false);
-  deliverReport.mockResolvedValue({ accepted: true });
+  deliverReport.mockResolvedValueOnce({ accepted: true }).mockResolvedValueOnce('rejected');
   changed('reports');
   await vi.waitFor(() => expect(records.get('accepted.completed')).toEqual({ accepted: true }));
-  expect(records.get('accepted.failed')).toEqual({ accepted: true });
+  expect(records.get('accepted.failed')).toBeUndefined();
+  expect(records.get('rejected.failed')).toBe(true);
   stop(); deliverReport.mockClear();
   stop = receiveTaskReports({ deliverReport } as never, desktop as never, log as never);
   await Promise.resolve(); await Promise.resolve();

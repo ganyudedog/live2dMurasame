@@ -27,6 +27,59 @@ function setup(stream: StreamFn) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Pi conversation dispatch and settlement', () => {
+  it('cancels a queued turn before the busy owner releases the parent', async () => {
+    const gate = deferred();
+    const stream = vi.fn<StreamFn>(async () => { await gate.promise; return complete(text('完成')); });
+    const { runtime, turn } = setup(stream);
+    const first = runtime.run(turn);
+    const controller = new AbortController();
+    const waiting = runtime.run({ ...turn, requestId: 'waiting', signal: controller.signal });
+    controller.abort(Error('已取消'));
+    try {
+      await expect(waiting).rejects.toThrow('已取消');
+    } finally { gate.resolve(); await first; runtime.dispose(); }
+    expect(stream).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry a failed delivery early when another channel finishes', async () => {
+    const { runtime, turn } = setup(() => complete(text('完成')));
+    const deliver = vi.fn().mockRejectedValueOnce(Error('offline')).mockResolvedValue(undefined);
+    const pending: Settlement = { role: 'settlement', id: 'report', taskId: 'external',
+      status: 'completed', text: '已完成', timestamp: 1 };
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      await runtime['settle']('report', pending, { ...turn, deliver });
+      await vi.advanceTimersByTimeAsync(2000);
+      await runtime.run({ ...turn, sessionScope: { source: 'local', conversationId: 'desktop' } });
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(deliver).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
+      expect(runtime['pending'].size).toBe(0);
+    } finally { runtime.dispose(); vi.useRealTimers(); }
+  });
+
+  it('settles another channel while the first channel is still awaiting delivery', async () => {
+    const gate = deferred();
+    const entered = deferred();
+    const { runtime, turn, deliver } = setup(async (_, context) => {
+      const messages = JSON.stringify(context.messages);
+      if (messages.includes('最终文本作为结算数据')) return complete(text('子任务完成'));
+      if (messages.includes('子任务完成')) return complete(text('已完成'));
+      if (context.messages.some(item => item.role === 'toolResult')) return complete(text('已提交'));
+      const task = messages.includes('plugin:qq') ? '任务甲' : '任务乙';
+      return complete(message([{ type: 'toolCall', name: 'delegate_skill', id: task, arguments: { task } }]));
+    });
+    try {
+      await runtime.run({ ...turn, sessionScope: { source: 'plugin:qq', conversationId: 'a', senderId: '1', verifiedPrivateOwner: true },
+        deliver: async () => { entered.resolve(); await gate.promise; } });
+      await entered.promise;
+      await runtime.run({ ...turn, sessionScope: { source: 'plugin:feishu', conversationId: 'b', senderId: '2', verifiedPrivateOwner: true } });
+      await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.any(String), '已完成',
+        expect.objectContaining({ sessionScope: expect.objectContaining({ source: 'plugin:feishu' }) })));
+    } finally { gate.resolve(); runtime.dispose(); }
+  });
+
   it('shares member workflow startup, releases failed reservations and keeps different tasks independent', async () => {
     const directory = deferred();
     const children = deferred();

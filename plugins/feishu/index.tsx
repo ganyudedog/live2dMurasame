@@ -21,11 +21,12 @@ export const feishuPlugin: PluginDefinition = {
     const channel = context.host.ai.openChannel({
       deliverReport: async report => {
         const key = 'delivery.' + report.id;
-        const receipt = await storage.get<{ replyMessageId?: string; unknown?: boolean }>(key);
+        const receipt = await storage.get<{ replyMessageId?: string; unknown?: boolean; permanent?: boolean }>(key);
         if (receipt?.replyMessageId) return { accepted: true, receiptId: receipt.replyMessageId };
+        if (receipt?.permanent) return 'rejected';
         if (receipt?.unknown) return 'unknown';
-        const target = report.requestId.startsWith(reminderPrefix)
-          ? { chatId: report.conversationId } : { messageId: report.requestId.slice('feishu:'.length) };
+        const target = report.requestId.startsWith('feishu:om_')
+          ? { messageId: report.requestId.slice('feishu:'.length) } : { chatId: report.conversationId };
         await storage.set('reply.' + report.id, { ...target,
           deliveryId: report.id, conversationId: report.conversationId, text: report.text });
         return 'pending';
@@ -129,6 +130,7 @@ export const feishuPlugin: PluginDefinition = {
         waiting.get(response.requestId)?.(response.status === 'done' ? response.text : undefined);
         return;
       }
+      if (!response.requestId.startsWith('feishu:om_')) return;
       const text = response.status === 'done' ? response.text?.trim() || '这轮对话没有生成文字回复。'
         : response.status === 'cancelled' ? '这轮对话已取消。' : '这轮对话处理失败。';
       const messageId = response.requestId.slice('feishu:'.length);

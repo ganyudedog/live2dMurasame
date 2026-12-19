@@ -24,7 +24,7 @@ export function readFlows(files: SkillDirectory) {
 }
 
 export function registerSkillCommands(cli: CliService, files: SkillDirectory) {
-  const management = { audience: 'skill', executionMode: 'sequential', omitFromEpisode: true } as const;
+  const management = { audience: 'skill', executionMode: 'sequential', omitFromEpisode: true, workflowEligible: false } as const;
   cli.register('skill.list', { ...management, description: '列出流程及挂载状态', schema: z.strictObject({}),
     execute: () => readFlows(files).map(({ name, mount }) => ({ name, mount, missing: cli.missingMounts(mount) })) });
   cli.register('skill.get', { ...management, description: '读取指定流程的挂载与正文', schema: key,

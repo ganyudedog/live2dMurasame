@@ -44,6 +44,8 @@ interface StoredCommand {
   taskIdArgument?: string;
   executionMode?: 'parallel' | 'sequential';
   localOnly: boolean;
+  persist: boolean;
+  workflowEligible: boolean;
   toJsonSchema: () => Record<string, unknown>;
   execute: (args: unknown, context: CommandContext, invocationId: string) => unknown | Promise<unknown>;
 }
@@ -79,6 +81,7 @@ export class CliService {
   private readonly captureDecision?: MessageDecisions['capture'];
   private readonly skillDirectory?: SkillDirectory;
   private readonly onCommandsChanged?: () => void;
+  private readonly reloadListeners: Array<() => void> = [];
   private readonly grants?: PluginCliGrantStore;
   private readonly store: CallStore;
   private readonly conversations?: ToolConversationService;
@@ -97,26 +100,32 @@ export class CliService {
   }
 
   private mounts(command: string) {
-    if (command === 'files.read') return [];
     return this.flows.filter(flow => flow.mount.some(item => item.command === command)).map(flow => flow.name);
   }
 
   reloadSkills() {
     this.flows = this.skillDirectory ? readFlows(this.skillDirectory) : [];
     for (const [name, definition] of this.commands) definition.skill = this.mounts(name);
+    for (const listener of this.reloadListeners) listener();
+  }
+
+  onReloadSkills(listener: () => void): void {
+    this.reloadListeners.push(listener);
   }
 
   missingMounts(mount: Flow['mount']) {
-    return mount.filter(item => item.command === 'files.read' || !this.commands.has(item.command)).map(item => item.command);
+    return mount.filter(item => !this.commands.has(item.command)).map(item => item.command);
   }
 
   register<TArgs>(name: string, definition: CliCommand<TArgs>): void {
     if (this.commands.has(name)) throw new Error(`Duplicate command: ${name}`);
     const instructions = definition.instructions?.trim();
+    const audience = definition.audience ?? 'skill';
+    const localOnly = definition.localOnly ?? false;
     this.commands.set(name, {
       requires: definition.requires,
       requestKey: definition.requestKey,
-      audience: definition.audience ?? 'skill',
+      audience,
       executionMode: definition.executionMode,
       schema: definition.schema,
       description: definition.description,
@@ -126,7 +135,9 @@ export class CliService {
       ...(definition.journalExcludedArgs?.length ? { journalExcludedArgs: [...definition.journalExcludedArgs] } : {}),
       ...(definition.turnImageArgument ? { turnImageArgument: definition.turnImageArgument } : {}),
       ...(definition.taskIdArgument ? { taskIdArgument: definition.taskIdArgument } : {}),
-      localOnly: definition.localOnly ?? false,
+      localOnly,
+      persist: definition.persist ?? true,
+      workflowEligible: definition.workflowEligible ?? (!localOnly && audience !== 'core'),
       toJsonSchema: () => definition.parameters ?? jsonSchemaOf(definition.schema),
       execute: (args, context, invocationId) => definition.execute(definition.schema.parse(args), context, invocationId),
     });
@@ -142,7 +153,12 @@ export class CliService {
 
     if (this.commands.has(name)) throw new Error(`Duplicate command: ${name}`);
     this.owners.set(name, owner);
-    this.register(name, definition);
+    const defaultEligible = !(definition.localOnly ?? false) && (definition.audience ?? 'skill') !== 'core';
+    const { persist: _persist, workflowEligible, ...externalDefinition } = definition;
+    this.register(name, {
+      ...externalDefinition,
+      workflowEligible: workflowEligible === false ? false : defaultEligible,
+    });
     this.onCommandsChanged?.();
     let removed = false;
     return () => {
@@ -217,30 +233,21 @@ export class CliService {
     return this.conversations?.compact(context, input) ?? false;
   }
 
-  canReadFiles(context: CommandContext): boolean {
-    return context.local || (context.verifiedPrivateOwner === true && this.isAvailable(context));
-  }
-
   mountCapabilities() {
-    return [...this.commands].filter(([name]) => name !== 'files.read')
+    return [...this.commands]
       .map(([name, definition]) => ({ name, description: definition.description, audience: definition.audience }));
   }
 
   workflowCapabilities() {
-    return [...this.commands].filter(([name, definition]) => this.workflowEligible(name, definition))
+    return [...this.commands].filter(([, definition]) => definition.workflowEligible)
       .map(([name, definition]) => ({ name, description: definition.description, skill: [...definition.skill], requires: definition.requires,
         parameters: definition.toJsonSchema().properties }));
-  }
-
-  private workflowEligible(name: string, definition: StoredCommand) {
-    return !definition.localOnly && definition.audience !== 'core' && !name.startsWith('skill.')
-      && !name.startsWith('workflow.') && !name.startsWith('pi.') && name !== 'files.read';
   }
 
   validateWorkflow(item: { commands: string[]; constraints: Record<string, Record<string, unknown>> }) {
     for (const name of item.commands) {
       const definition = this.commands.get(name);
-      if (!definition || !this.workflowEligible(name, definition)) throw Error('工作流缺少可用能力：' + name);
+      if (!definition || !definition.workflowEligible) throw Error('工作流缺少可用能力：' + name);
       const dependency = definition.requires;
       if (!dependency) continue;
       const { command, parameter, requiredParameter } = dependency;
@@ -264,16 +271,12 @@ export class CliService {
 
     const owner = isOwner(context);
     const denial = (name: string, definition: StoredCommand) => {
-      if (name === 'decision.resolve' && !granted) return 'Command unavailable';
       if (definition.localOnly && !context.local) return 'Command unavailable';
-      // Uploaded attachments are validated by the file reader and never exposed as agent tools.
-      if (name === 'files.read') return workflow ? 'Command unavailable' : undefined;
       if (definition.audience !== 'core' && !granted) return REMOTE_DISABLED;
-      if (name.startsWith('pi.') && !(granted && owner)) return 'Command unavailable';
       if (workflow) {
-        if (definition.audience === 'core' || name.startsWith('skill.')) return 'Command unavailable';
+        if (!definition.workflowEligible) return 'Command unavailable';
         if (!workflow.commands.includes(name)) return '工作流未授权此命令';
-      } else if (!owner && definition.audience !== 'core') {
+      } else if (!owner && definition.audience === 'skill') {
         return 'Command unavailable outside an authorized workflow';
       }
     };
@@ -285,7 +288,7 @@ export class CliService {
   }
 
   private catalog(denial: (name: string, definition: StoredCommand) => string | undefined): CommandCatalogEntry[] {
-    return [...this.commands].filter(([name, definition]) => name !== 'files.read' && !denial(name, definition))
+    return [...this.commands].filter(([name, definition]) => !denial(name, definition))
       .map(([name, definition]) => ({
         name,
         audience: definition.audience,
@@ -335,9 +338,14 @@ export class CliService {
     if (Date.now() - request.issuedAt > 86400000 || request.issuedAt > Date.now() + 60000) {
       throw new Error('Invocation expired; explicitly submit a new request');
     }
-    // Attachment bytes and extracted text must never enter the durable command journal.
-    if (request.command === 'files.read') {
-      return definition.execute(args, context, request.invocationId);
+    // Ephemeral read-only commands bypass durable CallStore persistence (unless a flow skill is mounted).
+    if (!definition.persist && !definition.skill.length) {
+      return definition.execute(args, {
+        ...context,
+        requestId: request.requestId ?? request.invocationId,
+        originRequestId: request.originRequestId,
+        workflow: request.workflow,
+      }, request.invocationId);
     }
     return this.invokeOnce(request, context, definition, args);
   }

@@ -156,6 +156,7 @@ const SystemAPI = {
   debugTrace: (payload: unknown) => ipcRenderer.send('ddd:system:renderer-trace', payload),
   listPlugins: () => ipcRenderer.invoke('ddd:system:plugins:list'),
   openExternal: (url: string) => ipcRenderer.invoke('ddd:system:open-external', url),
+  readTurnFile: (file: unknown, scope: unknown) => ipcRenderer.invoke('ddd:system:read-turn-file', { file, scope }),
 };
 
 const SubtitleAPI = {

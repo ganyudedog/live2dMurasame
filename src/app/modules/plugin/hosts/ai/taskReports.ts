@@ -24,7 +24,7 @@ export function receiveTaskReports(ai: Pick<AiHost, 'deliverReport'>, desktop: P
   let dirty = false;
   async function deliver(report: Report) {
     if (report.status !== 'completed' && report.status !== 'failed') return false;
-    if (await read('accepted.' + report.id)) return;
+    if (await read('accepted.' + report.id) || await read('rejected.' + report.id)) return;
     const scope = log.contextRegistry.register('TaskReport', { relation: 'task.delivery', params: { taskId: report.taskId }, behavior: '任务结果返回原会话' });
     const trace = scope.beginTrace('task.delivery', {}, 'plugin.conversation', report.trace);
     const ids = { taskId: report.taskId, requestId: report.requestId, reportId: report.id };
@@ -67,9 +67,10 @@ export function receiveTaskReports(ai: Pick<AiHost, 'deliverReport'>, desktop: P
         });
       }
       if (typeof state === 'object') await write('accepted.' + report.id, state);
+      if (state === 'rejected') await write('rejected.' + report.id, true);
 
       trace.end({ ...ids, status: typeof state === 'object' ? 'accepted' : state });
-      return typeof state !== 'object';
+      return typeof state !== 'object' && state !== 'rejected';
     } catch (error) {
       trace.fail('任务回报未确认', ids, error);
       return true;

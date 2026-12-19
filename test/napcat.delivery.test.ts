@@ -1,9 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CliService } from '../electron/modules/cli/service/CliService';
-import { CallStore } from '../electron/modules/cli/infrastructure/CallStore';
-import { registerFileRead } from '../electron/modules/cli/infrastructure/commands/registerFileRead';
+import { createTurnFileReader } from '../electron/infrastructure/system/turnFileReader';
 import { afterEach, expect, it, vi } from 'vitest';
 import { receiveTaskReports } from '../src/app/modules/plugin/hosts/ai/taskReports';
 import { NapCatClient } from '../plugins/napcat/NapCatClient';
@@ -414,12 +412,9 @@ it.each(['base64', 'url', 'stream'])('delivers a QQ document from %s through the
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-document-'));
   const { client, socket, submissions } = await setup();
   try {
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
-    const invoke = vi.fn(async (_id: string, request: unknown) => cli.invoke(request, {
-      source: 'plugin:live2d.napcat-bridge', local: false, owner: 'member', conversationId: 'qq:group:30003',
-    }));
-    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    const reader = createTurnFileReader({ access: () => ({ roots: [], denied: [] }), root: path.join(root, 'uploads') });
+    const readTurnFile = vi.fn((file: unknown, scope: unknown) => reader({ file, scope }));
+    vi.stubGlobal('window', { ...window, SystemAPI: { ...window.SystemAPI, readTurnFile } });
     const body = '蓝桥编号8934';
     const url = 'https://files.qq.com/fixture';
     vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
@@ -448,7 +443,7 @@ it.each(['base64', 'url', 'stream'])('delivers a QQ document from %s through the
     const sendIndex = mode === 'stream' ? 2 : 1;
     await vi.waitFor(() => expect(socket.sent[sendIndex]?.action).toBe('send_group_msg'));
     expect(submissions).toHaveLength(1);
-    expect(invoke).toHaveBeenCalledWith('s', expect.objectContaining({ command: 'files.read' }));
+    expect(readTurnFile).toHaveBeenCalledOnce();
     expect(String(socket.sent[sendIndex].params.group_id)).toBe('30003');
     expect(JSON.stringify(socket.sent[sendIndex].params.message)).toContain('编号为8934');
     socket.ack(sendIndex, 'ok');
@@ -462,13 +457,9 @@ it('reports a failed DOCX conversion through the parent to the original QQ group
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-invalid-doc-'));
   const { client, socket } = await setup();
   try {
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
     const uploads = path.join(root, 'uploads');
-    registerFileRead(cli, () => ({ roots: [], denied: [] }), uploads);
-    const invoke = async (_id: string, input: unknown) => cli.invoke(input, {
-      source: 'plugin:live2d.napcat-bridge', local: false, owner: 'member', conversationId: 'qq:group:30003',
-    });
-    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    const reader = createTurnFileReader({ access: () => ({ roots: [], denied: [] }), root: uploads });
+    vi.stubGlobal('window', { ...window, SystemAPI: { ...window.SystemAPI, readTurnFile: (file: unknown, scope: unknown) => reader({ file, scope }) } });
     complete.mockImplementationOnce(({ messages }) => {
       const prompt = JSON.stringify(messages);
       expect(prompt).toContain('读取失败（conversion）');
@@ -492,12 +483,8 @@ it.each(['private', 'quote', 'unavailable'])('forwards QQ file content or downlo
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-transfer-'));
   const { client, socket } = await setup();
   try {
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
-    const invoke = async (_session: string, request: unknown) => cli.invoke(request, {
-      local: false, owner: 'member', source: 'plugin:live2d.napcat-bridge', conversationId: 'fixture',
-    });
-    vi.stubGlobal('window', { ...window, CliAPI: { ...window.CliAPI, invoke } });
+    const reader = createTurnFileReader({ access: () => ({ roots: [], denied: [] }), root: path.join(root, 'uploads') });
+    vi.stubGlobal('window', { ...window, SystemAPI: { ...window.SystemAPI, readTurnFile: (file: unknown, scope: unknown) => reader({ file, scope }) } });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('发票编号4738')));
     const expected = mode === 'unavailable' ? '无法下载文件' : '发票号码为4738';
     complete.mockImplementationOnce(({ messages }) => {

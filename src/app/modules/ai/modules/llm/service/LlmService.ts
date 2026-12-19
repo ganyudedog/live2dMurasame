@@ -14,7 +14,7 @@ import { runCoreAgent } from '../application/coreAgent';
 import { createPresenceRuntime, type PresenceRuntimeOptions } from '../infrastructure/presenceRuntime';
 import type { CommandSession } from '../../../../../../../shared/cli/contracts';
 import type { ConversationInboxItem } from '../infrastructure/ConversationInbox';
-import { PiConversation } from '../infrastructure/PiConversation';
+import { CoreConversations } from '../infrastructure/CoreConversations';
 
 interface Stage2AskOptions {
   readonly images?: readonly string[];
@@ -88,7 +88,7 @@ export class LlmService {
     this.presence = createPresenceRuntime(this.log);
   }
 
-  private readonly conversations = new Map<string, PiConversation>();
+  readonly conversations = new CoreConversations();
   private feedback?: (id: string, sentences: ParsedSentence[]) => Promise<void>;
 
   bindParentReply(deliver: NonNullable<LlmService['feedback']>): void { this.feedback = deliver; }
@@ -286,13 +286,12 @@ export class LlmService {
         }
       };
 
-      const key = JSON.stringify([modelPath, 'local', 'desktop']);
-      const conversation = this.conversations.get(key) ?? new PiConversation(key);
-      this.conversations.set(key, conversation);
+      const sessionScope = { source: 'local', conversationId: 'desktop' };
+      const conversation = this.conversations.get(modelPath, sessionScope);
       const llmResult = await runCoreAgent({
         fileTexts: options.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: cleanText, requestId, signal: options.signal, channelReady,
-        sessionScope: { source: 'local', conversationId: 'desktop' },
+        sessionScope,
         inboxItem: options.inboxItem,
         openSession: () => this.openCommands?.() ?? Promise.resolve(null),
         ...(options.trace.spanId ? { parent: { traceId: options.trace.traceId, spanId: options.trace.spanId } } : {}),
@@ -436,8 +435,7 @@ export class LlmService {
   }
 
   dispose(): void {
-    for (const runtime of this.conversations.values()) runtime.dispose();
-    this.conversations.clear();
+    this.conversations.dispose();
     void this.presence.stop();
     this.memory.dispose();
   }

@@ -158,7 +158,7 @@ const createTransport = (emit, report) => {
         path: { message_id: replyTo },
         data: { msg_type: 'text', content: JSON.stringify({ text }), uuid },
       });
-      if (result.code !== 0 || !result.data?.message_id) throw Object.assign(new Error(result.msg || '飞书未返回回复回执'), { rejected: Boolean(result.code) });
+      if (result.code !== 0 || !result.data?.message_id) throw Object.assign(new Error(result.msg || '飞书未返回回复回执'), { rejected: Boolean(result.code), code: result.code });
       return { messageId: result.data.message_id };
     },
   };
@@ -252,6 +252,16 @@ export function startService(storage, report = () => {}) {
       }
     } catch (error) {
       const detail = error.response?.data;
+      if (Number(detail?.code ?? error.code) === 99992354) {
+        const key = reply.deliveryId ? `delivery.${id}` : `message.${reply.messageId}`;
+        storage.set(key, { rejected: true, permanent: true });
+        storage.set('pendingReplies', (storage.get('pendingReplies') ?? []).filter(item => deliveryKey(item) !== id));
+        if (!reply.deliveryId) storage.set('pendingMessages', (storage.get('pendingMessages') ?? []).filter(item => item !== key));
+        attempts.delete(id);
+        storage.set('deliveryError', '飞书拒绝无效消息 ID，已停止重试');
+        report('delivery.failed', { messageId: reply.messageId, reason: 'invalid open_message_id', code: 99992354 }, true);
+        return;
+      }
       if (reply.deliveryId) {
         const knownRejected = detail?.code || error.rejected;
         storage.set(`delivery.${id}`, knownRejected ? { rejected: true } : { unknown: true });

@@ -57,6 +57,7 @@ export const createPluginHosts = (deps: PluginHostDependencies): InstalledPlugin
     : null;
   const executionLifetime = new AbortController();
   const executeConversation = createDefaultConversationExecutor(deps.config, deps.log, {
+    conversations: deps.ai?.llm?.conversations,
     signal: executionLifetime.signal,
     onReminder: (request, context, options, origin) => {
       if (!reminderRuntime) throw new Error('提醒运行时不可用');

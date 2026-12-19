@@ -28,33 +28,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { JsonModelMemoryRepository } from '../electron/infrastructure/persistence/JsonModelMemoryRepository';
-import { collectUploads, registerFileRead } from '../electron/modules/cli/infrastructure/commands/registerFileRead';
+import { collectUploads, createTurnFileReader } from '../electron/infrastructure/system/turnFileReader';
 import { CliService } from '../electron/modules/cli/service/CliService';
 import { CallStore } from '../electron/modules/cli/infrastructure/CallStore';
 import { ConversationInbox } from '../src/app/modules/ai/modules/llm/infrastructure/ConversationInbox';
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('hands off anonymous ordered content once before releasing the hashed upload', async () => {
+it('hands off anonymous ordered content once and cleans temporary hashed uploads immediately', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inbox-test-'));
   try {
     const uploads = path.join(root, 'uploads');
     const source = path.join(root, 'original.md');
     fs.writeFileSync(source, '本机正文');
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-    registerFileRead(cli, () => ({ roots: [root], denied: [uploads] }), uploads);
+    const reader = createTurnFileReader({ access: () => ({ roots: [root], denied: [uploads] }), root: uploads });
+    const readTurnFile = vi.fn((file: unknown, scope: unknown) => reader({ file, scope }));
     const inbox = new ConversationInbox();
-    const release: (() => Promise<void>)[] = [];
-    const context = { local: true, source: 'local', owner: 'local', conversationId: 'desktop',
-      onClose: (cleanup: () => Promise<void>) => release.push(cleanup) };
-    const invoke = vi.fn((_id: string, request: unknown) => cli.invoke(request, context));
-    const close = vi.fn(async () => {
-      expect(inbox.pending()[0].body).toContain('【文件内容】\n上传正文');
-      expect(inbox.pending()[0].files).toBeUndefined();
-      expect(fs.readdirSync(uploads, { recursive: true }).some(file => /[0-9a-f]{64}\.txt$/.test(String(file)))).toBe(true);
-      await Promise.all(release.map(fn => fn()));
-    });
-    vi.stubGlobal('window', { CliAPI: { open: async () => 'session', invoke, close } });
+    vi.stubGlobal('window', { SystemAPI: { readTurnFile } });
     const item = { kind: 'user' as const, source: 'local', conversationId: 'desktop', requestId: 'unique', isOwner: true,
       body: '概括', files: [{ name: 'secret.txt', bytes: new TextEncoder().encode('上传正文') }, { path: source }] };
     const run = vi.fn((ready: { body: string }) => {
@@ -66,43 +56,39 @@ it('hands off anonymous ordered content once before releasing the hashed upload'
     expect(inbox.pending()[0].files).toHaveLength(2);
     expect(inbox.enqueue(item, run)).toBe(result);
     expect(await result).toBe('概括\n\n【文件内容】\n上传正文\n\n【文件内容】\n本机正文');
-    expect(invoke).toHaveBeenCalledTimes(2);
-    expect(invoke).toHaveBeenCalledWith('session', expect.objectContaining({ command: 'files.read' }));
+    expect(readTurnFile).toHaveBeenCalledTimes(2);
     expect(run).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-it('shares reads with the child while keeping writes delegated and local paths owner-only', async () => {
+it('keeps local path reads restricted to authorized owners while pi tools handle delegated writes', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tools-test-'));
   const file = path.join(root, 'source.md');
   const uploads = path.join(root, 'uploads');
   const access = () => ({ roots: [root], denied: [uploads] });
   const cli = new CliService(new CallStore(path.join(root, 'calls.json')), { read: () => ['plugin:test'] } as never);
-  registerFileRead(cli, access, uploads);
+  const readTurnFile = createTurnFileReader({ access, isGranted: source => source === 'plugin:test', root: uploads });
   registerPiTools(cli, access);
   const member = { local: false, owner: 'member', source: 'plugin:test', conversationId: 'group' };
   const owner = { ...member, verifiedPrivateOwner: true };
-  const request = (args: unknown) => ({ command: 'files.read', args, invocationId: crypto.randomUUID(), issuedAt: Date.now() });
   const deliver = vi.fn(async () => {});
   let parent = 0, child = 0;
   const runtime = new PiConversation(crypto.randomUUID(), fixtureStream(({ tools, messages }) => {
     const names = tools.map(tool => tool.function.name);
-    expect(names).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls']));
     expect(names).not.toContain('files_read');
     const body = JSON.stringify(messages);
     if (names.includes('delegate_skill')) {
-      expect(names).not.toContain('write');
-      if (parent++ === 0) return fixtureCall('read', { path: file });
-      if (parent === 2) return fixtureCall('delegate_skill', { task: '改写 source.md' });
+      expect(names).toEqual(['delegate_skill']);
+      if (parent++ === 0) return fixtureCall('delegate_skill', { task: '改写 source.md' });
       return fixtureText(body.includes('写入完毕') ? '已更新 source.md' : '处理中');
     }
+    expect(names).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls']));
     if (child++ === 0) {
-      expect(body).toContain('旧正文');
-      expect(body).not.toContain('source.md');
-      return fixtureCall('ls', { path: '.' });
+      expect(body).toContain('source.md');
+      return fixtureCall('read', { path: file });
     }
     if (child === 2) {
+      expect(body).toContain('旧正文');
       expect(body).toContain('source.md');
       return fixtureCall('write', { path: 'source.md', content: '新正文' });
     }
@@ -111,10 +97,10 @@ it('shares reads with the child while keeping writes delegated and local paths o
   try {
     fs.writeFileSync(file, '旧正文');
     expect(cli.list(member)).toEqual([]);
-    expect(cli.list(owner).filter(entry => entry.audience === 'all')).toHaveLength(4);
-    expect(await cli.invoke(request({ path: file }), member)).toMatchObject({ error: 'denied' });
-    expect(await cli.invoke(request({ path: path.dirname(root) + '/outside.md' }), owner)).toMatchObject({ error: 'denied' });
-    expect(await cli.invoke(request({ name: 'a.txt', bytes: new TextEncoder().encode('正文') }), { ...member, source: 'plugin:other' })).toMatchObject({ text: '正文' });
+    expect(cli.list(owner).filter(entry => entry.audience === 'all')).toHaveLength(0);
+    expect(await readTurnFile({ file: { path: file }, scope: { source: 'plugin:test' } })).toMatchObject({ error: 'denied' });
+    expect(await readTurnFile({ file: { path: path.dirname(root) + '/outside.md' }, scope: { source: 'plugin:test', isOwner: true } })).toMatchObject({ error: 'denied' });
+    expect(await readTurnFile({ file: { name: 'a.txt', bytes: new TextEncoder().encode('正文') }, scope: { source: 'plugin:other' } })).toMatchObject({ text: '正文' });
     const result = await runtime.run({ requestId: 'edit', text: '改写 ' + file, persona: '测试', config: { model: 'fixture', apiKey: 'fixture' },
       openSession: async () => ({ invoke: (input: unknown) => cli.invoke(input, owner), close: async () => {} }) as never, deliver });
     expect(result).not.toHaveProperty('archiveText');
@@ -128,17 +114,15 @@ it('shares reads with the child while keeping writes delegated and local paths o
 
 it('does not reparse a consumed attachment after the consumer fails', async () => {
   const inbox = new ConversationInbox();
-  const invoke = vi.fn(async () => ({ text: '正文', truncated: false }));
-  const close = vi.fn(async () => {});
-  vi.stubGlobal('window', { CliAPI: { open: async () => 'session', invoke, close } });
+  const readTurnFile = vi.fn(async () => ({ text: '正文', truncated: false }));
+  vi.stubGlobal('window', { SystemAPI: { readTurnFile } });
   const item = { kind: 'user' as const, source: 'local', conversationId: 'desktop', requestId: 'duplicate',
     body: '读取', isOwner: true, files: [{ name: 'input.txt', bytes: new TextEncoder().encode('正文') }] };
   const consume = vi.fn(async () => { throw new Error('generation failed'); });
   const first = inbox.enqueue(item, consume);
   await expect(first).rejects.toThrow('generation failed');
   expect(inbox.enqueue(item, consume)).toBe(first);
-  expect(invoke).toHaveBeenCalledOnce();
-  expect(close).toHaveBeenCalledOnce();
+  expect(readTurnFile).toHaveBeenCalledOnce();
   expect(consume).toHaveBeenCalledOnce();
   expect(inbox.pending()).toEqual([]);
 });
@@ -146,14 +130,14 @@ it('does not reparse a consumed attachment after the consumer fails', async () =
 it.each(['desktop', 'group'])('delivers DOCX content and archives the anonymous turn on %s', async target => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-test-'));
   const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-  registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
+  const reader = createTurnFileReader({ access: () => ({ roots: [], denied: [] }), root: path.join(root, 'uploads') });
   const context = { local: target === 'desktop', source: target === 'desktop' ? 'local' : 'plugin:test', owner: target, conversationId: target };
   const invoke = vi.fn(async (_id: string, input: unknown) => cli.invoke(input, context));
   userData.mockReturnValue(root);
   const repository = new JsonModelMemoryRepository();
   const memory = { get: vi.fn(), appendConversation: vi.fn(async (turn: unknown) => repository.appendConversation(root, turn)) };
   const api = { open: async () => 'session', invoke, close: async () => {}, claim: async () => ({}), finish: vi.fn(async () => {}), reply: vi.fn(async () => {}), recordSpan: vi.fn(async () => {}) };
-  vi.stubGlobal('window', { MemoryAPI: memory, CliAPI: api });
+  vi.stubGlobal('window', { MemoryAPI: memory, CliAPI: api, SystemAPI: { readTurnFile: (file: unknown, scope: unknown) => reader({ file, scope }) } });
   const log = new LogService({ windowKind: 'pet', startedAt: 0, configSnapshot: null } satisfies BootstrapContext);
   const snapshot = { activeModelPath: 'pet', globalModelConfig: { apiKey: 'test', llmModels: [{ id: 'test', efforts: [], effortsSource: 'none', probedAt: 0 }] } } as unknown as PetConfigSnapshot;
   // A minimal OOXML package containing a single paragraph.
@@ -235,10 +219,8 @@ it('cleans expired hashes and rejected uploads, preserves originals and reports 
     fs.utimesSync(dir, 0, 0);
     await collectUploads(uploads);
     expect(fs.readdirSync(uploads)).toEqual([]);
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-    registerFileRead(cli, () => ({ roots: [root], denied: [uploads] }), uploads);
-    const invoke = (args: unknown) => cli.invoke({ command: 'files.read', args, issuedAt: Date.now(), invocationId: crypto.randomUUID() },
-      { source: 'local', local: true, owner: 'local', conversationId: 'desktop' });
+    const reader = createTurnFileReader({ access: () => ({ roots: [root], denied: [uploads] }), root: uploads });
+    const invoke = (file: unknown) => reader({ file, scope: { source: 'local', isOwner: true } });
     const original = path.join(root, 'empty.txt');
     fs.writeFileSync(original, '');
     expect(await invoke({ path: original })).toEqual({ error: 'empty', text: '', truncated: false });
@@ -268,7 +250,7 @@ it('converts local Office documents through pi.read after checking the allowed r
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-it('reads a local file directly in the parent without dispatch', async () => {
+it('keeps project file tools in the child and preserves the requested path', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'parent-read-'));
   const source = path.join(root, 'private.md');
   const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
@@ -281,19 +263,28 @@ it('reads a local file directly in the parent without dispatch', async () => {
   };
   const deliver = vi.fn(async () => {});
   let round = 0;
-  const runtime = new PiConversation(crypto.randomUUID(), fixtureStream(({ messages }) => {
-    if (round++ === 0) return fixtureCall('read', { path: source });
-    const number = JSON.stringify(messages).match(/编号(\d+)/)?.[1];
+  const runtime = new PiConversation(crypto.randomUUID(), fixtureStream(({ messages, tools }) => {
+    if (tools.some(item => item.function.name === 'read')) {
+      if (round++ === 0) {
+        expect(JSON.stringify(messages)).toContain('private.md');
+        return fixtureCall('read', { path: source });
+      }
+    } else if (!JSON.stringify(messages).includes('settlements')) {
+      if (!messages.some(item => item.role === 'toolResult')) return fixtureCall('delegate_skill', { task: '读取 ' + source });
+      return fixtureText('已派工');
+    }
+    const number = JSON.stringify(messages).match(/编号(?:为)?(\d+)/)?.[1];
     return fixtureText('private.md 的编号为' + number);
   }));
   try {
     fs.writeFileSync(source, '编号8675');
     const result = await runtime.run({ requestId: 'local-read', text: '读取 ' + source, persona: '测试',
       config: { model: 'fixture', apiKey: 'fixture' }, openSession: async () => ({ invoke, close: async () => {} }) as never, deliver });
-    expect(result.text).toBe('private.md 的编号为8675');
+    expect(result.text).toBe('已派工');
+    expect(runtime.agent.state.tools.map(tool => tool.name)).toEqual(['delegate_skill']);
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledWith(expect.anything(), 'private.md 的编号为8675', expect.anything()));
     expect(result).not.toHaveProperty('archiveText');
-    expect(commands).toEqual(['commands.list', 'pi.read']);
-    expect(deliver).not.toHaveBeenCalled();
+    expect(commands.filter(command => command === 'pi.read')).toHaveLength(1);
   } finally {
     runtime.dispose();
     fs.rmSync(root, { recursive: true, force: true });

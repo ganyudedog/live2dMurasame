@@ -12,11 +12,12 @@ import { LlmMemoryRepository } from '@app/modules/ai/modules/llm/infrastructure/
 import { type ReminderToolRequest } from '@app/modules/ai/modules/llm/application/skillLoop';
 import { runCoreAgent } from '@app/modules/ai/modules/llm/application/coreAgent';
 import type { CommandSession } from '../../../../../../shared/cli/contracts';
-import { PiConversation } from '@app/modules/ai/modules/llm/infrastructure/PiConversation';
+import { CoreConversations } from '@app/modules/ai/modules/llm/infrastructure/CoreConversations';
 import { openCommandSession } from '@app/shared/electron/commandSession';
 import { classifyConversationError, createDiagnosticId, sanitizeLogDetail } from '../../publicError';
 
 export interface ConversationExecutorOptions {
+  readonly conversations?: CoreConversations;
   readonly onReminder?: (request: ReminderToolRequest, context: Parameters<PluginConversationExecutor>[2], options: Parameters<PluginConversationExecutor>[0], origin: Parameters<PluginConversationExecutor>[1]) => Promise<unknown> | unknown;
   readonly signal?: AbortSignal;
 }
@@ -27,12 +28,11 @@ export const createDefaultConversationExecutor = (
   log: LogService,
   executorOptions: ConversationExecutorOptions = {},
 ): PluginConversationExecutor => {
-  const conversations = new Map<string, PiConversation>();
+  const conversations = executorOptions.conversations ?? new CoreConversations();
   const lifetime = new AbortController();
   const dispose = () => {
     lifetime.abort();
-    for (const conversation of conversations.values()) conversation.dispose();
-    conversations.clear();
+    if (!executorOptions.conversations) conversations.dispose();
   };
   executorOptions.signal?.addEventListener('abort', dispose, { once: true });
   const personalMemory = new MemoryService(
@@ -106,9 +106,7 @@ export const createDefaultConversationExecutor = (
         senderId: request.sender?.id, channelKey: options.conversationId, memoryArchive: archive,
         ...(verifiedOwner ? { verifiedPrivateOwner: true } : {}) };
       commands = await openCommandSession(sessionScope);
-      const key = JSON.stringify([modelPath, options.source, options.conversationId, context.conversationId]);
-      const conversation = conversations.get(key) ?? new PiConversation(key);
-      conversations.set(key, conversation);
+      const conversation = conversations.get(modelPath, sessionScope);
       const response = await runCoreAgent({
         fileTexts: context.inboxItem?.fileResults?.map(file => file.text).filter(Boolean),
         conversation, text: request.text, requestId: context.requestId, sender: request.sender, signal: context.signal, channelReady,
@@ -117,11 +115,13 @@ export const createDefaultConversationExecutor = (
         ...(trace.spanId ? { parent: { traceId: trace.traceId, spanId: trace.spanId } } : {}),
         onReminder: verifiedOwner && executorOptions.onReminder ? reminder => executorOptions.onReminder!(reminder, context, options, request) : undefined,
         deliver: async (id, text, origin) => {
+          if (lifetime.signal.aborted) return 'rejected' as const;
           const deliveryStarted = performance.now();
           ensureModelPath();
           const receipt = await options.deliverReport?.({ id, requestId: origin.requestId,
             conversationId: origin.sessionScope?.conversationId ?? context.conversationId, text, sender: origin.sender, trace: origin.trace,
             isOwner: origin.sessionScope?.verifiedPrivateOwner, memoryArchive: origin.sessionScope?.memoryArchive });
+          if (receipt === 'rejected') return 'rejected' as const;
           if (typeof receipt !== 'object' || !receipt.accepted) throw new Error('父 agent 回复等待渠道接受回执');
           trace.recordDeliveredTurn?.(request.text, text, options.source, deliveryStarted);
           if (archive && modelPath) await memory.appendConversation({ source: options.source, modelPath, archive: origin.sessionScope?.memoryArchive ?? archive,

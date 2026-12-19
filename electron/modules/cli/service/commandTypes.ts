@@ -19,6 +19,7 @@ import type { Observability } from '../../../../shared/logging/spanContext.js';
 export type CommandSkill = string | readonly string[];
 
 export interface CommandContext {
+  signal?: AbortSignal;
   onClose?: (cleanup: () => Promise<void>) => void;
   source: string;
   conversationId: string;
@@ -84,5 +85,9 @@ export interface CliCommand<TArgs> {
   /** 目录里直接使用的 JSON Schema。运行时插件跨进程登记时无法传递 Zod。 */
   parameters?: Record<string, unknown>;
   localOnly?: boolean;
+  /** 仅内置命令可声明：是否允许写入成员工作流（默认 !localOnly && audience !== 'core'；外部插件仅允许显式收紧为 false）。 */
+  workflowEligible?: boolean;
+  /** 仅内置命令可声明：是否写入 CallStore（tasks.json），默认 true；只读命令可设为 false。 */
+  persist?: boolean;
   execute: (args: TArgs, context: CommandContext, invocationId: string) => unknown | Promise<unknown>;
 }

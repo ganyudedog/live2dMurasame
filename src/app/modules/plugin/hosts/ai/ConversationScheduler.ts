@@ -55,7 +55,7 @@ export class ConversationScheduler implements ConversationPool {
   private readonly running = new Set<string>();
   private readonly groupCounts = new Map<string, number>();
   private readonly processingReports = new Map<string, string>();
-  private readonly deliveredReports = new Map<string, { accepted: true; receiptId?: string }>();
+  private readonly deliveredReports = new Map<string, { accepted: true; receiptId?: string } | 'rejected'>();
   private readonly reportsInFlight = new Set<string>();
   private disposed = false;
 
@@ -86,29 +86,24 @@ export class ConversationScheduler implements ConversationPool {
     if (!channel) return 'pending';
     const delivered = this.deliveredReports.get(report.id);
     if (delivered) return delivered;
-    const generated = this.processingReports.get(report.id);
-    if (generated) {
-      const result = await channel.options.deliverReport?.({ ...report, requestId: report.requestId, text: generated });
-      if (typeof result === 'object' && result.accepted) {
-        this.deliveredReports.set(report.id, result);
-        this.processingReports.delete(report.id);
-      }
-      return result ?? 'pending';
-    }
     if (this.reportsInFlight.has(report.id)) return 'pending';
     this.reportsInFlight.add(report.id);
-    const queued = channel.enqueueTaskReport(report, async text => {
+    const deliver = async (text: string) => {
       this.processingReports.set(report.id, text);
       try {
-        const result = await channel.options.deliverReport?.({ ...report, requestId: report.requestId, text });
-        if (typeof result === 'object' && result.accepted) {
+        const result = await channel.options.deliverReport?.({ ...report, text });
+        if (result === 'rejected' || (typeof result === 'object' && result.accepted)) {
           this.deliveredReports.set(report.id, result);
           this.processingReports.delete(report.id);
         }
+        return result ?? 'pending';
       } finally {
         this.reportsInFlight.delete(report.id);
       }
-    }, () => {
+    };
+    const generated = this.processingReports.get(report.id);
+    if (generated) return deliver(generated);
+    const queued = channel.enqueueTaskReport(report, async text => { await deliver(text); }, () => {
       this.reportsInFlight.delete(report.id);
     });
     if (!queued) this.reportsInFlight.delete(report.id);

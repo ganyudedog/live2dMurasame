@@ -28,6 +28,12 @@ export function createPlugin({ protectedRoot }, run = execute) {
     });
   }
   const gh = (...args) => run('gh', args);
+  register('gh.repo.view', {
+    description: 'Get GitHub repository visibility, URL and detected license for owner/name.',
+    instructions: '核验仓库是否开源，优先用 gh.repo.search 定位并用 gh.repo.view 分别核实可见性和许可证。已知本地仓库可用 git.remote 确认归属。许可证未识别时查仓库根目录的许可文件，公开不等于开源。仅对公开信息用 web.search 补充核验，不要扫描整个工作区。',
+    schema: z.strictObject({ repo }),
+    execute: async ({ repo }) => JSON.parse(await gh('repo', 'view', repo, '--json', 'nameWithOwner,url,visibility,licenseInfo')),
+  });
   register('gh.repo.list', {
     description: 'List repositories visible under a known organization or user. Follow nextCursor until null for a complete inventory.',
     schema: z.strictObject({ owner, cursor: z.string().min(1).optional() }),
@@ -113,6 +119,7 @@ export function createPlugin({ protectedRoot }, run = execute) {
     return root;
   }
   const operations = {
+    remote: z.strictObject(local),
     status: z.strictObject(local),
     diff: z.strictObject({ ...local, staged: z.boolean().optional(), base: ref.optional(), head: ref.optional() }),
     log: z.strictObject({ ...local, limit: z.number().int().min(1).max(100).optional() }),
@@ -128,7 +135,8 @@ export function createPlugin({ protectedRoot }, run = execute) {
     const name = 'git.' + action;
     register(name, {
       ...(action === 'push' ? { requestKey: args => [args.path, args.remote, args.branch] } : {}),
-      description: 'Git ' + action + ' at absolute repository root. Commit staged changes or specified tracked files. Push HEAD to branch. Pull fast-forward only.',
+      description: action === 'remote' ? 'Identify the origin host and repository at an absolute repository root. Credentials are omitted.'
+        : 'Git ' + action + ' at absolute repository root. Commit staged changes or specified tracked files. Push HEAD to branch. Pull fast-forward only.',
       schema,
       execute: async (target, context) => {
         const needsDecision = action === 'push' ? Boolean(target.force) : ['reset', 'clean', 'branch.delete', 'rebase'].includes(action);
@@ -137,6 +145,12 @@ export function createPlugin({ protectedRoot }, run = execute) {
         target.path = root;
         const args = [];
         switch (action) {
+          case 'remote': {
+            const raw = await run('git', ['remote', 'get-url', 'origin'], root);
+            const url = new URL(raw.replace(/^git@([^:]+):/, 'ssh://$1/'));
+            if (!['https:', 'http:', 'ssh:', 'git:'].includes(url.protocol)) throw Error('非网络远端');
+            return { host: url.hostname, repo: url.pathname.replace(/^\//, '').replace(/\.git$/, '') };
+          }
           case 'status': args.push('status', '--short', '--branch'); break;
           case 'log': args.push('log', '--oneline', '-n', String(target.limit ?? 20)); break;
           case 'diff':

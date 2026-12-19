@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runFileWorker } from '../runFileWorker.js';
 import { registerPiTools } from './registerPiTools.js';
 import { CliService } from '../../service/CliService.js';
 import { CallStore } from '../CallStore.js';
@@ -19,6 +20,30 @@ function setup() {
   return { root, allowed, denied, cli, context, invoke };
 }
 describe('Pi file execution in the main process', () => {
+  it('checks directory entries and identifies folders off the main thread', async () => {
+    const { allowed, invoke } = setup();
+    fs.mkdirSync(path.join(allowed, 'folder'));
+    for (let i = 0; i < 40; ++i) fs.writeFileSync(path.join(allowed, i + '.txt'), 'test');
+    const checks = vi.spyOn(PiFileAccess.prototype, 'check');
+    try {
+      const result = JSON.stringify(await invoke('pi.ls', {}));
+      expect(result).toContain('folder/');
+      expect(result).not.toContain('userdata');
+      expect(checks.mock.calls.length).toBeLessThan(8);
+    } finally { checks.mockRestore(); }
+  });
+
+  it('propagates CLI cancellation and enforces the worker deadline', async () => {
+    const { allowed, cli, context } = setup();
+    const controller = new AbortController();
+    const pending = cli.invoke({ command: 'pi.grep', args: { pattern: 'test' },
+      invocationId: crypto.randomUUID(), issuedAt: Date.now() }, { ...context, signal: controller.signal });
+    setTimeout(() => controller.abort(Error('取消检索')), 5);
+    await expect(pending).rejects.toThrow('取消检索');
+    const policy = { roots: [allowed], denied: [] };
+    await expect(runFileWorker({ mode: 'list', root: allowed, policy }, undefined, 1)).rejects.toThrow('超时');
+  });
+
   it('uses Pi read, write and edit with sequential mutations', async () => {
     const { cli, context, invoke, allowed } = setup();
     expect(cli.list(context).map(tool => tool.name)).toEqual(['pi.read', 'pi.grep', 'pi.find', 'pi.ls', 'pi.edit', 'pi.write', 'pi.powershell']);
@@ -54,6 +79,20 @@ describe('Pi file execution in the main process', () => {
     const { allowed, denied } = setup(); fs.symlinkSync(denied, path.join(allowed, 'alias'), 'junction');
     const guard = new PiFileAccess(() => ({ roots: [allowed], denied: [denied] }));
     expect(() => guard.check(path.join(allowed, 'alias', 'secret.txt'))).toThrow();
+  });
+  it('keeps timers responsive during traversal and skips dependencies unless targeted', async () => {
+    const { allowed, invoke } = setup();
+    const deps = path.join(allowed, 'node_modules');
+    fs.mkdirSync(deps);
+    fs.writeFileSync(path.join(deps, 'license.txt'), 'dependency');
+    for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(allowed, i + '.txt'), 'content');
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 5);
+    try {
+      expect(JSON.stringify(await invoke('pi.find', { pattern: '**/license.txt' }))).not.toContain('node_modules');
+      expect(ticks).toBeGreaterThan(0);
+      expect(JSON.stringify(await invoke('pi.find', { path: deps, pattern: '**/license.txt' }))).toContain('license.txt');
+    } finally { clearInterval(timer); }
   });
   it.runIf(process.platform === 'win32')('rejects a hard link to protected data in both file and PowerShell tools', async () => {
     const { allowed, denied, invoke } = setup();

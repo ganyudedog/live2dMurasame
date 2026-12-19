@@ -44,6 +44,7 @@ interface RuntimeCliCommand {
   taskIdArgument?: string;
   parameters: Record<string, unknown>;
   localOnly?: boolean;
+  workflowEligible?: boolean;
   execute: (args: Record<string, unknown>, context: unknown, invocationId: string, host: RuntimeCliHost) => unknown;
 }
 
@@ -93,6 +94,7 @@ const readCommands = (module: unknown): RuntimeCliCommand[] => {
       ...(typeof item.taskIdArgument === 'string' ? { taskIdArgument: item.taskIdArgument } : {}),
       parameters,
       ...(item.localOnly === true ? { localOnly: true } : {}),
+      ...(item.workflowEligible === false ? { workflowEligible: false } : {}),
       execute: item.execute as RuntimeCliCommand['execute'],
     }];
   });
@@ -162,6 +164,7 @@ export const registerRuntimeCli = async (cli: CliService, pluginDir: string | re
           ...(command.turnImageArgument ? { turnImageArgument: command.turnImageArgument } : {}),
           ...(command.taskIdArgument ? { taskIdArgument: command.taskIdArgument } : {}),
           ...(command.localOnly ? { localOnly: true } : {}),
+          ...(command.workflowEligible === false ? { workflowEligible: false } : {}),
           parameters: command.parameters,
           schema: { parse: (value: unknown) => parseJsonSchemaArgs(command.parameters, value) },
           execute: (args, context, invocationId) => {

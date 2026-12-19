@@ -25,7 +25,7 @@ export interface ChannelReport {
 
 export interface ConversationChannelOptions {
   /** Called again with the same ID until the adapter confirms a platform receipt. */
-  readonly deliverReport?: (report: ChannelReport) => Promise<{ accepted: true; receiptId?: string } | 'pending' | 'unknown'>;
+  readonly deliverReport?: (report: ChannelReport) => Promise<{ accepted: true; receiptId?: string } | 'pending' | 'unknown' | 'rejected'>;
   readonly source: string;
   readonly conversationId: string;
   readonly interaction: InteractionPolicy;

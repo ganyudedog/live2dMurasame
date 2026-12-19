@@ -1,11 +1,12 @@
 import { withoutFileNames } from '../domain/fileContent';
-import { openCommandSession, commandRequest } from '@app/shared/electron/commandSession';
 import type { FileResult, TurnFile } from '../../../../../../../shared/ai/turnFiles';
 
 export interface ConversationInboxItem {
   readonly replyToRequestId?: string;
   readonly files?: readonly TurnFile[];
   readonly fileResults?: readonly FileResult[];
+  /** Original user text before attachment excerpts are appended into `body`. */
+  readonly rawBody?: string;
   readonly kind: 'user' | 'task' | 'reminder';
   readonly requestId: string;
   readonly source: string;
@@ -114,29 +115,27 @@ export class ConversationInbox {
 
   private async readFiles(entry: InboxEntry, lane: InboxLane) {
     const { files, ...record } = entry.item;
-    const session = await openCommandSession({ source: record.source, channelKey: record.channelKey,
-      conversationId: record.conversationId, senderId: record.sender?.id, memoryArchive: record.archive,
-      ...(record.isOwner ? { verifiedPrivateOwner: true } : {}) }).catch(() => null);
+    const reader = typeof window === 'undefined' ? undefined : window.SystemAPI?.readTurnFile;
+    const scope = { source: record.source, ...(record.isOwner ? { isOwner: true } : {}) };
     const names = files?.map(file => 'path' in file ? file.path : file.name) ?? [];
     const results: FileResult[] = [];
-    try {
-      for (const file of files ?? []) {
-        if ('error' in file) {
-          results.push({ text: '', truncated: false, error: file.error });
-          continue;
-        }
-        try {
-          if (!session) throw Error('Missing command session');
-          const result = await session.invoke({ ...commandRequest('files.read', file), requestId: record.requestId }) as FileResult;
-          results.push({ ...result, text: withoutFileNames(result.text, names) });
-        } catch { results.push({ text: '', truncated: false, error: 'io' }); }
+    for (const file of files ?? []) {
+      if ('error' in file) {
+        results.push({ text: '', truncated: false, error: file.error });
+        continue;
       }
-      const sections = results.map(result => result.error ? `【文件内容】\n读取失败（${result.error}），请告知用户该文件未读成。`
-        : `【文件内容】\n${result.text}${result.truncated ? '\n[内容已截断]' : ''}`);
-      const body = [withoutFileNames(record.body, names), ...sections].filter(Boolean).join('\n\n').trimEnd();
-      entry.item = { ...record, body, fileResults: results };
-      lane.current = entry.item;
-    } finally { await session?.close(); }
+      try {
+        if (!reader) throw Error('Missing SystemAPI.readTurnFile');
+        const result = await reader(file, scope);
+        results.push({ ...result, text: withoutFileNames(result.text, names) });
+      } catch { results.push({ text: '', truncated: false, error: 'io' }); }
+    }
+    const sections = results.map(result => result.error ? `【文件内容】\n读取失败（${result.error}），请告知用户该文件未读成。`
+      : `【文件内容】\n${result.text}${result.truncated ? '\n[内容已截断]' : ''}`);
+    const rawBody = record.rawBody ?? withoutFileNames(record.body, names);
+    const body = [rawBody, ...sections].filter(Boolean).join('\n\n').trimEnd();
+    entry.item = { ...record, rawBody, body, fileResults: results };
+    lane.current = entry.item;
   }
 
   private async drain(laneKey: string, lane: InboxLane) {

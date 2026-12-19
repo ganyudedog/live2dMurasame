@@ -59,7 +59,7 @@ const MENU_STRUCTURE: MenuGroup[] = [
     items: [
       { key: 'ai-settings', label: 'AI 设置', icon: <Bot /> },
       { key: 'ai-persona', label: '角色人设', icon: <UserRound /> },
-      { key: 'ai-workflows', label: '工作流与流程', icon: <Workflow /> },
+      { key: 'ai-workflows', label: '技能与知识库', icon: <Workflow /> },
     ],
   },
 ];

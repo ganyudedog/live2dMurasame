@@ -114,10 +114,24 @@ it('binds a returned decision marker to the actual command and scopes approval t
   expect(seen).toEqual([false, true, false]);
 });
 
+it('distinguishes public visibility from licensing and never returns origin credentials', async () => {
+  const { root, invoke } = await setup(async (program, args, cwd) => {
+    if (program === 'gh') {
+      expect(args).toEqual(['repo', 'view', 'test/demo', '--json', 'nameWithOwner,url,visibility,licenseInfo']);
+      return JSON.stringify({ visibility: 'PUBLIC', licenseInfo: null });
+    }
+    if (args[0] === 'rev-parse') return cwd!;
+    return 'https://user:secret@github.com/test/demo.git?token=private';
+  });
+  const repo = fs.mkdtempSync(path.join(root, 'repo-'));
+  expect(await invoke('git.remote', { path: repo }, 'remote')).toEqual({ host: 'github.com', repo: 'test/demo' });
+  expect(await invoke('gh.repo.view', { repo: 'test/demo' }, 'view')).toEqual({ visibility: 'PUBLIC', licenseInfo: null });
+});
+
 it('requires an installed plugin when approving an archived operation', async () => {
   const { cli, invoke, dispose, archive, start, resolve } = await decisionSetup(async () => 'test/demo');
   const git = cli.list(owner).filter(command => /^(git|gh)\./.test(command.name));
-  expect(git).toHaveLength(18);
+  expect(git).toHaveLength(20);
   expect(git.every(command => command.audience === 'skill')).toBe(true);
   cli.claim(owner, 'before', 'merge');
   const target = { repo: 'test/demo', number: 3, method: 'merge' };
@@ -272,7 +286,7 @@ it('uses only the seven-day archive after command journal cleanup, including del
     const [a, b] = await start('day7', privateOwner, 'delayed');
     expect(a.status).toBe('pending');
     grants.read = () => [];
-    await expect(resolve(a.id, 'day7', true, privateOwner)).rejects.toThrow('unavailable');
+    await expect(resolve(a.id, 'day7', true, privateOwner)).rejects.toThrow('not enabled');
     grants.read = () => [member.source];
     await resolve(a.id, 'day7', true, privateOwner);
     vi.setSystemTime(now + 86400000);

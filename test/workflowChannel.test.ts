@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { z } from 'zod';
 import { fixtureCall, fixtureStream, fixtureText } from './piModelFixture';
+import { CoreConversations } from '../src/app/modules/ai/modules/llm/infrastructure/CoreConversations';
 import { editWorkflow } from '../electron/interface/ipc/workflowEditor';
 import { registerCliIpc } from '../electron/interface/ipc/registerCliIpc';
 import { CliService } from '../electron/modules/cli/service/CliService';
@@ -18,6 +19,61 @@ import { createDefaultConversationExecutor } from '../src/app/modules/plugin/hos
 const stream = vi.hoisted(() => vi.fn());
 vi.mock('@earendil-works/pi-ai/api/openai-completions', () => ({ stream }));
 afterEach(() => vi.unstubAllGlobals());
+
+it('shares a verified owner across channels without sharing request receipts or redirecting child results', async () => {
+  const conversations = new CoreConversations();
+  const desktop = { source: 'local', conversationId: 'desktop' };
+  const qq = { source: 'plugin:qq', conversationId: 'group', senderId: '123', verifiedPrivateOwner: true };
+  const feishu = { source: 'plugin:feishu', conversationId: 'dm', senderId: 'abc', verifiedPrivateOwner: true };
+  const runtime = conversations.get('pet', desktop);
+  const other = conversations.get('pet', feishu);
+  expect(conversations.get('pet', qq)).toBe(runtime);
+  expect(other).toBe(runtime);
+  expect(conversations.get('pet', { ...qq, verifiedPrivateOwner: false })).not.toBe(runtime);
+  expect(conversations.get('other', desktop)).not.toBe(runtime);
+  const catalog = [{ name: 'files.read', audience: 'skill', description: 'read', skill: ['files'],
+    parameters: { type: 'object', properties: {} } }];
+  const turn = { requestId: 'same-id', persona: '角色', config: { model: 'fixture', apiKey: 'fixture' },
+    openSession: async () => ({ invoke: async () => catalog, close: async () => {} }) as never };
+  const original = vi.fn(async () => {});
+  const second = vi.fn(async () => {});
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const child = vi.fn(async () => { await gate; return fixtureText('child result'); });
+  stream.mockImplementation(fixtureStream(({ messages, tools }) => {
+    if (!tools.some(tool => tool.function.name === 'delegate_skill')) return child();
+    const receipt = messages.find(item => item.role === 'toolResult');
+    if (!receipt) return fixtureCall('delegate_skill', { task: '核对仓库' });
+    const data = JSON.stringify(receipt.content);
+    if (data.includes('child result')) return fixtureText('已核对');
+    return fixtureText(data.includes('reused') ? '复用' : '已派工');
+  }));
+  try {
+    const first = await runtime.run({ ...turn, text: '开始', sessionScope: qq, deliver: original });
+    expect(first.text).toBe('已派工');
+    const next = await other.run({ ...turn, text: '继续', sessionScope: feishu, deliver: second });
+    expect(next.text).toBe('复用');
+    const messages = other.agent.state.messages;
+    expect(JSON.stringify(messages.find(item => item.role === 'user'))).toContain('plugin:qq');
+    expect(messages.find(item => item.role === 'toolResult')).toMatchObject({
+      details: { reused: true, resultChannel: { source: 'plugin:qq', conversationId: 'group' } },
+    });
+    release();
+    await vi.waitFor(() => expect(original).toHaveBeenCalledWith(expect.any(String), '已核对',
+      expect.objectContaining({ sessionScope: qq })));
+    expect(second).not.toHaveBeenCalled();
+    expect(child).toHaveBeenCalledOnce();
+    const executor = createDefaultConversationExecutor({} as never, {} as never, { conversations });
+    executor.dispose?.();
+    expect(conversations.get('pet', desktop)).toBe(runtime);
+    stream.mockImplementation(fixtureStream(() => fixtureText('桌面可用')));
+    await expect(runtime.run({ ...turn, sessionScope: desktop, text: '你好', deliver: second }))
+      .resolves.toMatchObject({ text: '桌面可用' });
+  } finally {
+    release();
+    conversations.dispose();
+  }
+});
 
 it('routes owner setup, member dispatch and ordinary chat through inbox, bound IPC and the original channel', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-channel-'));

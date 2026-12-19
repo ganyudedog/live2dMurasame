@@ -25,17 +25,20 @@ export function SegmentedTabs<K extends string>({ items, value, onChange, label 
       const active = item.key === value;
       return <button key={item.key} type="button" role="tab" aria-selected={active}
         onClick={() => onChange(item.key)}
-        className={cn(`flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg px-3 text-left
+        className={cn(`flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-3 text-left
           transition-all duration-150 active:scale-[0.98]`,
+        item.count !== undefined ? 'justify-between' : 'justify-center',
         item.caption ? 'py-2' : 'py-1.5',
         active
           ? 'bg-card text-foreground shadow-card'
           : 'text-muted-foreground hover:bg-card/50 hover:text-foreground')}>
-        {item.icon ? <span aria-hidden="true"
-          className={cn('shrink-0 [&_svg]:size-4', active ? 'text-primary' : '')}>{item.icon}</span> : null}
-        <span className={cn('flex min-w-0 flex-col', !item.caption && 'items-center')}>
-          <span className="truncate text-[13px] font-medium" title={item.label}>{item.label}</span>
-          {item.caption ? <span className="truncate text-[11px] text-muted-foreground">{item.caption}</span> : null}
+        <span className={cn('flex min-w-0 items-center gap-2', item.count !== undefined && 'flex-1')}>
+          {item.icon ? <span aria-hidden="true"
+            className={cn('shrink-0 [&_svg]:size-4', active ? 'text-primary' : '')}>{item.icon}</span> : null}
+          <span className={cn('flex min-w-0 flex-col', !item.caption && item.count === undefined && 'items-center')}>
+            <span className="truncate text-[13px] font-medium" title={item.label}>{item.label}</span>
+            {item.caption ? <span className="truncate text-[11px] text-muted-foreground">{item.caption}</span> : null}
+          </span>
         </span>
         {item.count !== undefined ? <span aria-hidden="true"
           className={cn('grid h-4.5 min-w-4.5 shrink-0 place-items-center rounded-full px-1 text-[10px] tabular-nums',

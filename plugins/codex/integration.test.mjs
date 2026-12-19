@@ -116,8 +116,8 @@ describe('scanned Codex plugin', () => {
       expect(journal.turns).toHaveLength(0);
       expect(channel.sendText({ ...request, ...(withImage ? { images: [png] } : {}) }).accepted).toBe(true);
       await vi.waitFor(() => expect(respond).toHaveBeenCalledWith(expect.objectContaining({ status: 'done', text: '完成' })), { timeout: 4000 });
-      const requests = model.mock.calls.map(([body]) => body);
       await vi.waitFor(() => expect(fake.turns).toBe(before + 1));
+      const requests = model.mock.calls.map(([body]) => body);
       const childRequest = requests.find(body => body.tools.some(t => t.function.name === 'codex_task'));
       expect(JSON.stringify(childRequest.messages)).not.toContain('base64');
       const user = requests[0].messages.find(message => message.role === 'user').content;
@@ -173,11 +173,14 @@ describe('scanned Codex plugin', () => {
       backend.onLineage = event => lineage.push(event);
       backend.onSpan = span => spans.push(span);
       log.forwardBoundary = payload => backend.mirrorRenderer(null, payload);
-    const ctx = { local, owner: local ? 'local' : 'remote-user', source: local ? 'local' : 'plugin:bridge', conversationId: local ? 'desktop' : 'private-user' };
+    const ctx = { local, owner: local ? 'local' : 'remote-user', source: local ? 'local' : 'plugin:bridge', conversationId: local ? 'desktop' : 'private-user',
+      ...(!local ? { senderId: 'remote-user', verifiedPrivateOwner: true } : {}) };
     const cli = new CliService(new CallStore(path.join(cwd, 'calls.json')), { read: () => ['plugin:bridge'] }, undefined, backend);
     const release = await registerRuntimeCli(cli, fileURLToPath(new URL('../', import.meta.url)), backend, new PluginStorageService({ directory: cwd }));
     try {
-      await cli.invoke({ command: 'codex.task', args: { cwd, action: 'trust' }, issuedAt: Date.now(), invocationId: 'trust' }, ctx);
+      const trust = { command: 'codex.task', args: { cwd, action: 'trust' }, issuedAt: Date.now(), invocationId: 'trust' };
+      if (!local) await expect(cli.invoke(trust, { ...ctx, verifiedPrivateOwner: false })).rejects.toThrow('Command unavailable');
+      await cli.invoke(trust, ctx);
       const before = fake.turns;
       lineage.length = 0; // Registration has its own existing boundary.
       let invocation;

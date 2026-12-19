@@ -101,6 +101,7 @@ export const registerConfigCommands = (cli: CliService, dependencies: ModelComma
   };
   cli.register('config.get', {
     audience: 'skill',
+    workflowEligible: false,
     skill: 'settings',
     description: 'Read editable configuration and revision; credentials are excluded. model requires modelPath.',
     schema: readSchema,
@@ -108,6 +109,7 @@ export const registerConfigCommands = (cli: CliService, dependencies: ModelComma
   });
   cli.register('config.update', {
     skill: 'settings',
+    workflowEligible: false,
     description: 'Read config.get first, then submit a minimal patch with that revision. Saved does not imply TTS/ASR is ready.',
     schema: updateSchema,
     execute: (args, context) => {

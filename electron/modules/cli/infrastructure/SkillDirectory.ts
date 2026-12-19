@@ -8,7 +8,7 @@ export const skillName = z.string().regex(/^[\p{L}\p{N}_-]{1,80}$/u).refine(valu
 
 export function readSource(file: string) {
   const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw Error('工作流必须是 1 MiB 以内的独立文件');
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw Error('SKILL.md 必须是 1 MiB 以内的独立文件');
   return fs.readFileSync(file, 'utf8');
 }
 
@@ -20,9 +20,25 @@ export function parseFrontMatter(source: string) {
   return { ...header, body: match[2] };
 }
 
+export type SkillKind = 'workflow' | 'flow' | 'knowledge';
+
+export function skillKindOf(source: string): SkillKind {
+  try {
+    const frontMatter = parseFrontMatter(source) as Record<string, unknown>;
+    if (Object.hasOwn(frontMatter, 'mount')) return 'flow';
+    if (frontMatter.kind === 'knowledge') return 'knowledge';
+    return 'workflow';
+  } catch {
+    return 'workflow'; // Plain workflow drafts have no front matter yet.
+  }
+}
+
 export function isFlow(source: string) {
-  try { return Object.hasOwn(parseFrontMatter(source), 'mount'); }
-  catch { return false; } // Plain workflow drafts have no front matter yet.
+  return skillKindOf(source) === 'flow';
+}
+
+export function isKnowledge(source: string) {
+  return skillKindOf(source) === 'knowledge';
 }
 
 export class SkillDirectory {
@@ -37,7 +53,7 @@ export class SkillDirectory {
     const directory = path.join(this.root, skillName.parse(key));
     for (const target of [this.root, directory]) {
       const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (stat && !stat.isDirectory()) throw Error('无效的工作流目录');
+      if (stat && !stat.isDirectory()) throw Error('无效的 SKILL.md 目录');
     }
     return directory;
   }
@@ -59,13 +75,13 @@ export class SkillDirectory {
     const file = path.join(directory, 'SKILL.md');
     const exists = fs.lstatSync(file, { throwIfNoEntry: false });
     if (fs.existsSync(directory) && path.basename(fs.realpathSync(directory)) !== key) {
-      throw Error('工作流名称大小写不匹配');
+      throw Error('条目名称大小写不匹配');
     }
     if (replace) {
-      if (!exists?.isFile() || exists.nlink !== 1) throw Error('工作流不存在或文件无效');
-      if (isFlow(this.source(key)) !== isFlow(source)) throw Error('不能覆盖其他类型的 SKILL.md');
-    } else if (exists || this.keys().some(other => other.toLowerCase() === key.toLowerCase())) throw Error('工作流已存在，请更换名称');
-    if (Buffer.byteLength(source) > 1024 * 1024) throw Error('工作流过大');
+      if (!exists?.isFile() || exists.nlink !== 1) throw Error('条目不存在或文件无效');
+      if (skillKindOf(this.source(key)) !== skillKindOf(source)) throw Error('不能覆盖其他类型的 SKILL.md');
+    } else if (exists || this.keys().some(other => other.toLowerCase() === key.toLowerCase())) throw Error('条目已存在，请更换名称');
+    if (Buffer.byteLength(source) > 1024 * 1024) throw Error('SKILL.md 过大');
     fs.mkdirSync(directory, { recursive: true });
     const temporary = path.join(directory, randomUUID() + '.tmp');
     try {
@@ -77,10 +93,10 @@ export class SkillDirectory {
     }
   }
 
-  delete(key: string, kind: 'workflow' | 'flow') {
-    if (isFlow(this.source(key)) !== (kind === 'flow')) throw Error('SKILL.md 类型不匹配');
+  delete(key: string, kind: SkillKind) {
+    if (skillKindOf(this.source(key)) !== kind) throw Error('SKILL.md 类型不匹配');
     const directory = this.directory(key);
-    if (path.basename(fs.realpathSync(directory)) !== key) throw Error('工作流名称大小写不匹配');
+    if (path.basename(fs.realpathSync(directory)) !== key) throw Error('条目名称大小写不匹配');
     fs.unlinkSync(path.join(directory, 'SKILL.md'));
     if (!fs.readdirSync(directory).length) fs.rmdirSync(directory);
     this.onChange?.();

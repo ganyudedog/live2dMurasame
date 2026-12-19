@@ -79,6 +79,18 @@ describe('Feishu channel', () => {
       expect(sdk.reply.mock.calls[2][0].path).toEqual({ message_id: 'om_in' });
       expect(sdk.reply.mock.calls[2][0].data.uuid).not.toBe(sdk.reply.mock.calls[0][0].data.uuid);
       expect(sdk.reply).toHaveBeenCalledTimes(3);
+      respond({ requestId: 'child:internal', status: 'done', text: '内部回执' });
+      expect(storage.get('pendingReplies')).toEqual([]);
+      sdk.create.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_nested' } });
+      await deliverReport({ ...taskReport, id: 'nested', requestId: 'child:internal' });
+      await vi.waitFor(() => expect(storage.get('delivery.nested')).toEqual({ replyMessageId: 'om_nested' }));
+      expect(sdk.create.mock.lastCall[0].data.receive_id).toBe('oc_chat');
+      sdk.create.mockClear();
+      sdk.reply.mockResolvedValueOnce({ code: 99992354, msg: 'invalid open_message_id' });
+      await deliverReport({ ...taskReport, id: 'invalid' });
+      await vi.waitFor(() => expect(storage.get('delivery.invalid')).toMatchObject({ permanent: true }));
+      expect(storage.get('pendingReplies')).toEqual([]);
+      expect(await deliverReport({ ...taskReport, id: 'invalid' })).toBe('rejected');
       for (const [status, text, expected] of [
         ['error', '', '这轮对话处理失败。'],
         ['cancelled', '', '这轮对话已取消。'],

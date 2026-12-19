@@ -37,6 +37,7 @@ try {
     dependencies: {
       '@earendil-works/pi-coding-agent': source.dependencies['@earendil-works/pi-coding-agent'],
       '@firecrawl/anydoc': source.dependencies['@firecrawl/anydoc'],
+      '@vscode/ripgrep': source.dependencies['@vscode/ripgrep'],
       koffi: source.dependencies.koffi,
       yaml: source.dependencies.yaml,
       zod: source.dependencies.zod,

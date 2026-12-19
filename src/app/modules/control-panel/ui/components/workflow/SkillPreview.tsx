@@ -30,6 +30,7 @@ export function SkillPreview({ kind, preview, source, abilities }: {
 }) {
   const workflow = kind === 'workflow' && preview?.commands;
   const mounts = kind === 'flow' ? preview?.mount : undefined;
+  const knowledge = kind === 'knowledge' && preview && !preview.issue;
   return <div className="space-y-5">
     {workflow && <div className="space-y-4">
       {preview.description && <p className="text-[13px] leading-relaxed text-foreground">{preview.description}</p>}
@@ -64,7 +65,24 @@ export function SkillPreview({ kind, preview, source, abilities }: {
         </CommandRow>)}
       </ul>
     </Field>}
-    {(workflow || mounts) && <div className="border-t border-border" />}
+    {knowledge && <div className="space-y-4">
+      {preview.description && <p className="text-[13px] leading-relaxed text-foreground">{preview.description}</p>}
+      {preview.aliases && preview.aliases.length > 0 && <Field label="检索别名">
+        <div className="flex flex-wrap gap-1.5">
+          {preview.aliases.map(alias => <Badge key={alias} tone="primary">{alias}</Badge>)}
+        </div>
+      </Field>}
+      <Field label="可见范围">
+        <div className="flex flex-wrap gap-1.5">
+          {preview.channels?.length
+            ? preview.channels.map(id => <Badge key={id} tone={id === '*' ? 'warning' : 'outline'} className="font-mono">
+              {id === '*' ? '所有已授权渠道' : id}
+            </Badge>)
+            : <Badge tone="neutral">仅主人可见</Badge>}
+        </div>
+      </Field>
+    </div>}
+    {(workflow || mounts || knowledge) && <div className="border-t border-border" />}
     {(preview?.body ?? source).trim()
       ? <div className="text-[13px] leading-relaxed"><MarkdownText text={preview?.body ?? source} /></div>
       : <p className="text-xs text-muted-foreground">正文为空。</p>}

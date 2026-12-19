@@ -269,6 +269,7 @@ const applicationIpc = registerDomainIpc({
     getMainWindow: () => mainWindow,
     logService: backendLog,
     pluginStorageService,
+    protectedRoot: app.getPath('userData'),
 });
 const asrRuntime = applicationIpc.asrRuntime;
 let cliRuntime: ReturnType<typeof createCliModule> | null = null;

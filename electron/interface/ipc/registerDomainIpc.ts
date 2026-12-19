@@ -4,8 +4,11 @@ import { registerMemoryIpc } from './registerMemoryIpc.js';
 import { registerWindowIpc } from './registerWindowIpc.js';
 import { registerAsrIpc } from './registerAsrIpc.js';
 import { registerPluginIpc } from './registerPluginIpc.js';
-import { ipcMain, shell, type IpcMainEvent } from 'electron';
+import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { canonicalCommandSource } from '../../../shared/cli/sourceIdentity.js';
 import { parseExternalUrl } from '../../infrastructure/system/externalUrl.js';
+import { createShellAccess, createTurnFileReader } from '../../infrastructure/system/turnFileReader.js';
+import { PluginCliGrants } from '../../modules/cli/infrastructure/PluginCliGrants.js';
 import type { Live2dEnvironmentService } from '../../modules/live2denv/application/Live2dEnvironmentService.js';
 import type { ModelEnvironmentService } from '../../modules/modelenv/application/ModelEnvironmentService.js';
 import type { WindowApplicationService } from '../../modules/window/WindowApplicationService.js';
@@ -22,7 +25,14 @@ export interface DomainDependencies {
   getMainWindow: () => Electron.BrowserWindow | null;
   logService: BackendLogService;
   pluginStorageService: PluginStorageService;
+  protectedRoot?: string;
 }
+
+const assertTrustedRenderer = (event: IpcMainInvokeEvent): void => {
+  const url = new URL(event.senderFrame?.url ?? 'about:blank');
+  const dev = process.env.VITE_DEV_SERVER_URL;
+  if (url.protocol !== 'app:' && (!dev || url.origin !== new URL(dev).origin)) throw new Error('Untrusted system caller');
+};
 
 export const registerDomainIpc = (dependencies: DomainDependencies) => {
   const live2denv = registerLive2dEnvIpc(dependencies);
@@ -46,5 +56,16 @@ export const registerDomainIpc = (dependencies: DomainDependencies) => {
     await shell.openExternal(url);
     return true;
   });
+  if (dependencies.protectedRoot) {
+    const grants = new PluginCliGrants(dependencies.live2dEnvironmentService);
+    const readTurnFile = createTurnFileReader({
+      access: createShellAccess(dependencies.live2dEnvironmentService, dependencies.protectedRoot),
+      isGranted: source => grants.read().some(item => canonicalCommandSource(item) === canonicalCommandSource(source)),
+    });
+    ipcMain.handle('ddd:system:read-turn-file', (event, payload: unknown) => {
+      assertTrustedRenderer(event);
+      return readTurnFile(payload);
+    });
+  }
   return { ...live2denv, asrRuntime };
 };

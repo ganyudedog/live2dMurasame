@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { commandPrincipal } from '../../../shared/cli/principal.js';
 import { z } from 'zod';
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from 'electron';
 import type { CliService } from '../../modules/cli/service/CliService.js';
@@ -42,17 +43,19 @@ export const registerCliIpc = ({ ipcMain, cli }: { ipcMain: IpcMain; cli: CliSer
     trusted(event);
     const scope = scopeSchema.parse(input);
     const local = scope.source === 'local';
+    const controller = new AbortController();
     const context: CommandContext = {
       ...scope,
+      signal: controller.signal,
       verifiedPrivateOwner: scope.verifiedPrivateOwner === true,
-      principalId: local || (scope.verifiedPrivateOwner && scope.senderId && scope.source.startsWith('plugin:'))
-        ? 'local-owner' : JSON.stringify([scope.source, scope.conversationId, scope.senderId ?? '']),
+      principalId: commandPrincipal(scope),
       local,
       owner: local ? 'local' : JSON.stringify([scope.source, scope.conversationId, scope.senderId ?? '']),
     };
     if ([...sessions.values()].filter((item) => item.sender === event.sender).length >= 256) throw new Error('Too many command sessions');
     const id = randomUUID();
     const cleanup = new Set<() => Promise<void>>();
+    cleanup.add(async () => controller.abort());
     Object.defineProperty(context, 'onClose', { value: (release: () => Promise<void>) => {
       if (sessions.has(id)) cleanup.add(release);
       else void release();

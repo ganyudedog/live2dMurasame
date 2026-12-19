@@ -55,6 +55,7 @@ export const registerCoreQueryCommands = (
     skill: 'memory',
     description: '无参数读取最近十轮。用户主动追问历史时传 query 或 dates，可检索任务结算和工具记录，已验证主人在群聊也可查跨端个人归档。',
     omitFromEpisode: true,
+    persist: false,
     schema: historyQuery,
     execute: (args, context) => {
       const modelPath = dependencies.live2dEnvironmentService.snapshot().activeModelPath;
@@ -79,6 +80,7 @@ export const registerCoreQueryCommands = (
   cli.register('memory.core', {
     audience: 'core',
     skill: 'memory',
+    persist: false,
     description: '读取角色核心记忆正文。',
     schema: z.object({}).strict(),
     execute: (_args, context) => {
@@ -95,6 +97,7 @@ export const registerCoreQueryCommands = (
     skill: 'memory',
     description: '无参数读取当前会话命令账本。传 query 或 dates 检索归档中的工具记录，已验证主人可跨端查找。',
     omitFromEpisode: true,
+    persist: false,
     schema: historyQuery,
     execute: (args, context) => {
       if (!args.query && !args.dates?.length) return conversations.read(context);

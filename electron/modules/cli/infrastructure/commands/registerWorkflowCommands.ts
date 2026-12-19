@@ -54,10 +54,10 @@ export function listWorkflows(directory: SkillDirectory, context: CommandContext
 
 export function registerWorkflowCommands(cli: CliService, directory: SkillDirectory, access: PiFileAccess) {
   cli.register('workflow.list', {
-    audience: 'core', skill: 'workflow', schema: z.strictObject({}), description: '查询可用工作流，主人可查看渠道、命令和约束。',
+    audience: 'core', skill: 'workflow', persist: false, schema: z.strictObject({}), description: '查询可用工作流，主人可查看渠道、命令和约束。',
     execute: (_, context) => cli.isAvailable(context) || isOwner(context) ? listWorkflows(directory, context, cli) : [],
   });
-  const management = { skill: 'workflow', audience: 'skill', executionMode: 'sequential' } as const;
+  const management = { skill: 'workflow', audience: 'skill', executionMode: 'sequential', workflowEligible: false } as const;
   const save = (input: Workflow, replace: boolean) => {
     cli.validateWorkflow(input);
     return directory.save(input, replace);

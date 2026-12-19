@@ -49,7 +49,10 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
   const fetchSearch = vi.fn(async () => Response.json({ results: hits }));
   vi.stubGlobal('fetch', fetchSearch);
   vi.stubGlobal('window', { MemoryAPI: { appendConversation: archive }, CliAPI: {
-    open: async () => 'session', claim: session.claim, finish: session.finish, close: session.close,
+    open: async scope => {
+      if (mode === 'qq') Object.assign(context, { senderId: scope.senderId, verifiedPrivateOwner: scope.verifiedPrivateOwner });
+      return 'session';
+    }, claim: session.claim, finish: session.finish, close: session.close,
     reply: session.reply, invoke: (_, r) => session.invoke(r),
   } });
   const config = { activeModelPath: 'pet', globalModelConfig: { apiKey: 'chat-fixture', llmModels: [{ id: 'test', efforts: [] }] } };
@@ -103,7 +106,7 @@ it.each(['desktop', 'missing-token', 'qq'])('delivers a searched answer via %s',
       const turn = spans.find(s => s.name === 'conversation.turn');
       expect(spans).toContainEqual(expect.objectContaining({ name: 'cli.invoke', traceId: turn.traceId, parentSpanId: turn.spanId }));
     }
-    const unlisted = cli.list({ ...context, local: false, source: 'unlisted' });
+    const unlisted = cli.list({ ...context, local: false, verifiedPrivateOwner: false, source: 'unlisted' });
     expect(unlisted.some(entry => entry.audience === 'core')).toBe(true);
     expect(unlisted.some(entry => entry.name === 'web.search')).toBe(false);
     const coreRequest = model.mock.calls.at(-1)[0];

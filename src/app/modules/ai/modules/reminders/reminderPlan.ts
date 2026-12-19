@@ -6,8 +6,14 @@ const schedule = z.strictObject({
   hour: z.int().min(0).max(23), minute: z.int().min(0).max(59),
 });
 const countdownMark = () => /\{days(?::(\d{4}-\d{2}-\d{2}))?\}/g;
+export const reminderListInput = z.strictObject({
+  scope: z.enum(['all', 'current']).optional(),
+});
+export type ReminderListRequest = z.infer<typeof reminderListInput>;
+export const reminderListParameters = z.toJSONSchema(reminderListInput);
 export const reminderInput = z.strictObject({
-  action: z.enum(['add', 'update', 'remove']).optional(), id: z.string().trim().min(1).optional(),
+  action: z.enum(['list', 'add', 'update', 'remove']).optional(), id: z.string().trim().min(1).optional(),
+  scope: z.enum(['all', 'current']).optional(),
   dueAt: z.int().positive().optional(), schedule: schedule.optional(),
   sentence: z.string().trim().min(1).optional(), speak_text: z.string().trim().min(1).optional(),
   task: z.string().trim().min(1).optional(),
@@ -16,7 +22,14 @@ export type ReminderToolRequest = z.infer<typeof reminderInput>;
 export const reminderParameters = z.toJSONSchema(reminderInput);
 export function parseReminder(input: unknown, speech?: string | null) {
   const request = reminderInput.parse(input);
-  const { action = 'add', id, schedule, dueAt, sentence, task } = request;
+  const { action = 'add', id, schedule, dueAt, sentence, task, scope } = request;
+  if (action === 'list') {
+    if (id !== undefined || dueAt !== undefined || schedule !== undefined || sentence !== undefined || request.speak_text !== undefined || task !== undefined) {
+      throw Error('查询列表 list 不接受写入字段');
+    }
+    return request;
+  }
+  if (scope !== undefined) throw Error('scope 仅用于 list 查询');
   if (action !== 'add' && !id) throw Error('修改或删除需要原提醒 id');
   if (action === 'remove') return request;
   if (dueAt !== undefined && (dueAt <= Date.now() || !Number.isFinite(new Date(dueAt).getTime()))) throw Error('提醒时间必须在未来');

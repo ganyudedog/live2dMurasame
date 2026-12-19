@@ -167,17 +167,17 @@ it.each(['file', 'post'])('hands a Feishu %s attachment to the inbox and replies
     storage.set('settings', { enabled: true, appId: 'demo', appSecret: 'example' });
 
     const { ConversationScheduler } = await import('../../src/app/modules/plugin/hosts/ai/ConversationScheduler');
-    const { CliService } = await import('../../electron/modules/cli/service/CliService');
-    const { CallStore } = await import('../../electron/modules/cli/infrastructure/CallStore');
-    const { registerFileRead } = await import('../../electron/modules/cli/infrastructure/commands/registerFileRead');
+    const { createTurnFileReader } = await import('../../electron/infrastructure/system/turnFileReader');
     const fs = await import('node:fs');
     const path = await import('node:path');
     const os = await import('node:os');
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-file-'));
-    const cli = new CliService(new CallStore(path.join(root, 'calls.json')));
-    registerFileRead(cli, () => ({ roots: [], denied: [] }), path.join(root, 'uploads'));
-    const invoke = vi.fn(async (_id, input) => cli.invoke(input, { local: false, source: 'plugin:live2d.feishu', owner: 'member', conversationId: 'oc_doc' }));
-    vi.stubGlobal('window', { CliAPI: { open: async () => 'session', invoke, close: async () => {} } });
+    const reader = createTurnFileReader({
+      access: () => ({ roots: [], denied: [] }),
+      root: path.join(root, 'uploads'),
+    });
+    const readTurnFile = vi.fn((file, scope) => reader({ file, scope }));
+    vi.stubGlobal('window', { SystemAPI: { readTurnFile } });
     const execute = vi.fn(async (_options, request, turn) => {
       const code = request.text.match(/编号(\d+)/)?.[1];
       turn.emit({ status: 'done', text: '编号为' + code });
@@ -198,7 +198,10 @@ it.each(['file', 'post'])('hands a Feishu %s attachment to the inbox and replies
         chatType: 'p2p', rawContentType: type, ...attachment });
       await vi.waitFor(() => expect(storage.get('message.om_doc')).toEqual({ replyMessageId: 'om_answer' }));
       expect(sdk.resource).toHaveBeenCalledWith({ path: { message_id: 'om_doc', file_key: 'key_doc' }, params: { type: 'file' } });
-      expect(invoke).toHaveBeenCalledWith('session', expect.objectContaining({ command: 'files.read' }));
+      expect(readTurnFile).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'private.txt' }),
+        expect.objectContaining({ source: 'plugin:live2d.feishu' }),
+      );
       const question = type === 'post' ? '这个能看吗\n\n' : '';
       expect(execute.mock.calls[0][1].text).toBe(question + '【文件内容】\n编号8692');
       expect(storage.getTransient('files.om_doc')).toBeUndefined();

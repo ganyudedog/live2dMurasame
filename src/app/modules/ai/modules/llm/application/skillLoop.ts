@@ -4,7 +4,7 @@ import { stream as streamCompletions } from '@earendil-works/pi-ai/api/openai-co
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions/completions';
 import type { CommandDefinition, CommandSession } from '../../../../../../../shared/cli/contracts';
-import { parseReminder, reminderParameters, type ReminderToolRequest } from '../../reminders/reminderPlan';
+import { parseReminder, reminderListInput, reminderListParameters, reminderParameters, type ReminderToolRequest } from '../../reminders/reminderPlan';
 export type { ReminderToolRequest } from '../../reminders/reminderPlan';
 import { formatLocalClock } from '../domain/prompt';
 import type { Stage2LLMConfig } from '../domain/types';
@@ -83,7 +83,19 @@ export const runSkillLoop = async (options: SkillLoopOptions): Promise<SkillLoop
   const native: StreamFn = (model, context, args) => streamCompletions(model as Model<'openai-completions'>, context,
     { ...args, ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort as 'low' } : {}) });
   const stream = options.complete ? completionAdapter(options.complete, signal) : native;
-  const tools: AgentTool[] = options.onReminder ? [{ name: 'set_reminder', label: 'set_reminder', description: `在原渠道记录提醒，使用 dueAt 或 schedule。${formatLocalClock()}`,
+  const tools: AgentTool[] = options.onReminder ? [{
+    name: 'list_reminders', label: 'list_reminders',
+    description: `查询当前生效中的定时提醒与周期定时任务列表（含 id、触发时间、周期、内容与目标渠道）。默认返回全部渠道（scope:"all"），传 scope:"current" 仅查当前会话。${formatLocalClock()}`,
+    parameters: reminderListParameters,
+    execute: async (_id, args) => {
+      if (!options.onReminder) throw new Error('Reminder delivery is unavailable');
+      const { scope } = reminderListInput.parse(args ?? {});
+      const result = await options.onReminder({ action: 'list', ...(scope ? { scope } : {}) });
+      results.push({ command: 'list_reminders', args: scope ? { scope } : {}, result: observation(result) });
+      return { content: [{ type: 'text', text: observation(result) }], details: result };
+    },
+  }, {
+    name: 'set_reminder', label: 'set_reminder', description: `在原渠道记录、修改或删除提醒（修改/删除前可先用 list_reminders 查询 id），使用 dueAt 或 schedule。${formatLocalClock()}`,
     parameters: reminderParameters,
     execute: async (id, args) => {
       const key = JSON.stringify(args);
@@ -94,7 +106,7 @@ export const runSkillLoop = async (options: SkillLoopOptions): Promise<SkillLoop
         if ((request.action ?? 'add') === 'add') request.id ??= `reminder_${positions.get(id)}`;
         const result = await options.onReminder(request);
         results.push({ command: 'set_reminder', args, result: observation(result) });
-        reminderAttempts.set(key, result);
+        if (request.action !== 'list') reminderAttempts.set(key, result);
         return { content: [{ type: 'text', text: observation(result) }], details: result };
       } catch (failure) { reminderAttempts.set(key, String(failure)); throw failure; }
     },

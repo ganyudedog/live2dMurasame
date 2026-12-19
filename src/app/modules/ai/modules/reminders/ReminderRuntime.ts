@@ -151,9 +151,43 @@ export class ReminderRuntime {
 
   apply(input: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history']) {
     const request = parseReminder(input);
+    if (request.action === 'list') return this.list(channel, request.scope ?? 'all');
     if (request.action === 'update') return this.update(request.id!, request, channel);
     if (request.action === 'remove') return this.remove(request.id!, channel);
     return this.add(request, channel, history);
+  }
+
+  list(channel?: ReminderChannel, scope: 'all' | 'current' = 'all') {
+    const matchesChannel = (owner: ReminderChannel) => {
+      if (!channel || owner.kind !== channel.kind) return false;
+      if (owner.kind === 'desktop') return true;
+      return channel.kind === 'channel' && owner.source === channel.source && owner.conversationId === channel.conversationId;
+    };
+    const defaultTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const reminders = this.records
+      .filter(item => scope !== 'current' || !channel || matchesChannel(item.channel))
+      .slice()
+      .sort((a, b) => a.dueAt - b.dueAt)
+      .map(item => {
+        const timezone = item.timezone ?? defaultTimezone;
+        return {
+          id: item.id,
+          dueAt: item.dueAt,
+          dueAtLocal: formatReminderTime(item.dueAt, timezone),
+          timezone,
+          ...(item.schedule ? { schedule: item.schedule } : {}),
+          ...(item.cron ? { cron: item.cron } : {}),
+          ...(item.task ? { task: item.task } : { sentence: item.sentence }),
+          ...(item.speakText ? { speakText: item.speakText } : {}),
+          channel: item.channel.kind === 'desktop'
+            ? { kind: 'desktop' as const }
+            : { kind: 'channel' as const, source: item.channel.source, conversationId: item.channel.conversationId },
+          ...(channel ? { currentChannel: matchesChannel(item.channel) } : {}),
+          ...(item.submittedAt !== undefined ? { pendingDelivery: true } : {}),
+          ...(item.retryAt !== undefined ? { retryAt: item.retryAt } : {}),
+        };
+      });
+    return { count: reminders.length, reminders };
   }
 
   private plan(request: ReminderToolRequest, channel: ReminderChannel, history?: ReminderRecord['history'], old?: ReminderRecord): ReminderRecord {
@@ -320,6 +354,23 @@ const missedOccurrence = (item: ReminderRecord): number | undefined => {
     .find((run) => calendarDate(run.getTime(), item.timezone!) <= deadline);
   if (!onOrBeforeDeadline || onOrBeforeDeadline.getTime() <= item.dueAt) return;
   return onOrBeforeDeadline.getTime();
+};
+
+const formatReminderTime = (at: number, timezone: string): string => {
+  try {
+    return new Intl.DateTimeFormat('sv-SE', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(at);
+  } catch {
+    return new Date(at).toISOString();
+  }
 };
 
 export const reminderStorageKey = STORAGE_KEY;

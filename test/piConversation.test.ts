@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
-import type { AssistantMessage } from '@earendil-works/pi-ai';
+import { getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import { PiConversation, convertPiMessages, type Settlement } from '../src/app/modules/ai/modules/llm/infrastructure/PiConversation';
+import { runCoreAgent } from '../src/app/modules/ai/modules/llm/application/coreAgent';
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const message = (content: AssistantMessage['content']): AssistantMessage => ({ role: 'assistant', content, api: 'openai-completions',
@@ -417,6 +418,54 @@ describe('Pi conversation dispatch and settlement', () => {
         taskId: 'same-task', childId: 'new-child', status: 'failed', text: '后台失败详情', timestamp: 2 } });
       expect(result.text).toBe('外部任务失败');
       expect(runtime.agent.state.messages.filter(item => item.role === 'settlement')).toHaveLength(1);
+    } finally { runtime.dispose(); }
+  });
+
+  it('exposes list_reminders directly to the core agent for owners and hides it for non-owner members', async () => {
+    let seenParentTools: string[] = [];
+    const stream: StreamFn = (_model, context) => {
+      seenParentTools = getCurrentTools(context.messages).map(tool => tool.name);
+      if (context.messages.some(item => item.role === 'toolResult')) {
+        return complete(text('当前有一条 08:00 每日资讯提醒'));
+      }
+      if (seenParentTools.includes('list_reminders')) {
+        return complete(message([{ type: 'toolCall', id: 'call-list', name: 'list_reminders', arguments: {} }]));
+      }
+      return complete(text('没有提醒查询权限'));
+    };
+    const { runtime, turn, invoke } = setup(stream);
+    const onReminder = vi.fn(async () => ({ count: 1, reminders: [{ id: 'rem-daily', task: '每日资讯', dueAtLocal: '2026-12-20 08:00:00' }] }));
+    try {
+      const ownerResult = await runCoreAgent({
+        conversation: runtime,
+        config: turn.config,
+        text: '我现在有哪些定时提醒？',
+        requestId: 'owner-list',
+        sessionScope: { source: 'local', conversationId: 'desktop' },
+        openSession: turn.openSession,
+        onReminder,
+        deliver: async () => {},
+      });
+      expect(seenParentTools).toContain('list_reminders');
+      expect(onReminder).toHaveBeenCalledWith({ action: 'list' });
+      expect(ownerResult.rawText).toContain('08:00');
+      expect(invoke).not.toHaveBeenCalledWith(expect.objectContaining({ command: 'tools.history' }));
+
+      const memberResult = await runtime.run({
+        ...turn,
+        requestId: 'member-list',
+        text: '查一下提醒',
+        sessionScope: { source: 'plugin:feishu', conversationId: 'oc_group', senderId: 'u_other' },
+        extraParentTools: [{
+          name: 'list_reminders',
+          label: 'list_reminders',
+          description: 'list',
+          parameters: { type: 'object', properties: {} } as never,
+          execute: async () => ({ content: [{ type: 'text', text: '{}' }], details: {} }),
+        }],
+      });
+      expect(seenParentTools).not.toContain('list_reminders');
+      expect(memberResult.text).toBe('没有提醒查询权限');
     } finally { runtime.dispose(); }
   });
 });

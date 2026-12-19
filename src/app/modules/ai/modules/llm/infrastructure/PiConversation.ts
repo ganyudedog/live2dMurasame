@@ -51,6 +51,7 @@ export interface PiTurn {
   openSession: (scope?: CommandScope) => Promise<CommandSession | null | undefined>;
   /** A parent-authored follow-up goes directly to the channel's accepted-body path. */
   deliver: (id: string, text: string, origin: Origin) => Promise<void | 'rejected'>;
+  extraParentTools?: AgentTool[];
   extraChildTools?: AgentTool[];
 }
 
@@ -391,8 +392,11 @@ export class PiConversation {
   }
 
   private parentTools(catalog: CommandDefinition[], origin: PiTurn, workflows?: WorkflowIndexEntry[]): AgentTool[] {
-    const tools = catalog.filter(item => (item.audience === 'core' || item.audience === 'all'))
-      .map(item => this.commandTool(item, origin, origin.requestId));
+    const tools = [
+      ...catalog.filter(item => (item.audience === 'core' || item.audience === 'all'))
+        .map(item => this.commandTool(item, origin, origin.requestId)),
+      ...(workflows ? [] : origin.extraParentTools ?? []),
+    ];
     const ownerSkills = workflows ? [] : selectSkillCommands(catalog);
     const extra = workflows ? [] : origin.extraChildTools ?? [];
     if (!ownerSkills.length && !extra.length && !workflows?.length) return tools;

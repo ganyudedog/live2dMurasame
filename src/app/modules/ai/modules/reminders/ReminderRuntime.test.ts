@@ -452,4 +452,44 @@ describe('ReminderRuntime', () => {
     expect(next).toBeGreaterThan(Date.now());
     expect(next - Date.now()).toBeLessThan(86_400_000);
   });
+
+  it('lists active reminders sorted by dueAt with channel scoping and safe metadata', () => {
+    const runtime = new ReminderRuntime({ desktopDeliver: async () => undefined });
+    const later = Date.now() + 120_000;
+    const sooner = Date.now() + 60_000;
+    const qq = { kind: 'channel' as const, channelId: 'qq-1', source: 'plugin:live2d.napcat-bridge', conversationId: 'qq:user:1', requestId: 'secret-req', isOwner: true };
+    const feishu = { kind: 'channel' as const, channelId: 'fs-1', source: 'plugin:live2d.feishu', conversationId: 'oc_news', isOwner: true };
+
+    runtime.add({ id: 'r-later', dueAt: later, task: '生成每日资讯' }, feishu, { modelPath: '/secret/model' });
+    runtime.add({ id: 'r-sooner', dueAt: sooner, sentence: '去喝水' }, qq);
+    runtime.add({ id: 'r-desktop', dueAt: later + 60_000, sentence: '休息一下' }, { kind: 'desktop' });
+
+    const all = runtime.apply({ action: 'list' }, qq) as { count: number; reminders: Array<Record<string, unknown>> };
+    expect(all.count).toBe(3);
+    expect(all.reminders.map(item => item.id)).toEqual(['r-sooner', 'r-later', 'r-desktop']);
+    expect(all.reminders[0]).toMatchObject({
+      id: 'r-sooner',
+      dueAt: sooner,
+      sentence: '去喝水',
+      currentChannel: true,
+      channel: { kind: 'channel', source: 'plugin:live2d.napcat-bridge', conversationId: 'qq:user:1' },
+    });
+    expect(typeof all.reminders[0].dueAtLocal).toBe('string');
+    expect(all.reminders[1]).toMatchObject({
+      id: 'r-later',
+      task: '生成每日资讯',
+      currentChannel: false,
+      channel: { kind: 'channel', source: 'plugin:live2d.feishu', conversationId: 'oc_news' },
+    });
+    expect(all.reminders[1]).not.toHaveProperty('history');
+    expect(all.reminders[0].channel).not.toHaveProperty('requestId');
+
+    const currentOnly = runtime.apply({ action: 'list', scope: 'current' }, qq) as { count: number; reminders: Array<{ id: string }> };
+    expect(currentOnly.count).toBe(1);
+    expect(currentOnly.reminders.map(item => item.id)).toEqual(['r-sooner']);
+
+    expect(() => parseReminder({ action: 'list', sentence: '非法字段' })).toThrow(/不接受写入字段/);
+    expect(() => parseReminder({ action: 'add', scope: 'all', dueAt: sooner, sentence: '非法字段' })).toThrow(/scope 仅用于 list/);
+    runtime.dispose();
+  });
 });

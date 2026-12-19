@@ -61,4 +61,17 @@ describe('skillLoop reminder tool', () => {
     expect(input.session.invoke).toHaveBeenCalledTimes(1);
     expect(input.session.invoke).toHaveBeenCalledWith(expect.objectContaining({ command: 'commands.list' }));
   });
+
+  it('exposes list_reminders to query active reminders without invoking the command session', async () => {
+    const complete = vi.fn()
+      .mockResolvedValueOnce({ content: null, tool_calls: [{ id: 'tool-list', type: 'function' as const, function: { name: 'list_reminders', arguments: JSON.stringify({ scope: 'current' }) } }] })
+      .mockResolvedValueOnce({ content: '目前有一条喝水提醒', tool_calls: [] });
+    const onReminder = vi.fn(async () => ({ count: 1, reminders: [{ id: 'rem-1', sentence: '喝水' }] }));
+    const input = base(complete);
+    const result = await runSkillLoop({ ...input, onReminder });
+    expect(onReminder).toHaveBeenCalledWith({ action: 'list', scope: 'current' });
+    expect(input.session.invoke).toHaveBeenCalledTimes(1);
+    expect(result.context).toContain('rem-1');
+    expect(result.handled).toBe(true);
+  });
 });

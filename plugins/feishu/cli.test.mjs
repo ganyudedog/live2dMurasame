@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { registerApp } from '@larksuiteoapi/node-sdk';
-import { commands, markdownToBlocks } from './cli.mjs';
+import { commands, markdownToBlocks, markdownToBlockTree, parseInlineElements } from './cli.mjs';
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({ registerApp: vi.fn() }));
 const create = commands.find(command => command.name === 'feishu.app.create').execute;
@@ -88,6 +88,144 @@ describe('feishu document commands', () => {
     expect(blocks[1].bullet.elements[0].text_run.content).toBe('一项');
     expect(blocks[2].code.style.language).toBe(30);
     expect(JSON.stringify(blocks)).not.toContain('# 标题');
+  });
+
+  it('parses inline bold, italic, strikethrough, inline code, markdown links, and bare urls', () => {
+    expect(parseInlineElements('**链接**：http://www.gamelook.com.cn/2026/12/609010/')).toEqual([
+      { text_run: { content: '链接', text_element_style: { bold: true } } },
+      { text_run: { content: '：' } },
+      {
+        text_run: {
+          content: 'http://www.gamelook.com.cn/2026/12/609010/',
+          text_element_style: { link: { url: encodeURIComponent('http://www.gamelook.com.cn/2026/12/609010/') } },
+        },
+      },
+    ]);
+
+    expect(parseInlineElements('**一句话说明：** 标识 `__vite-browser-external` 与 `server.fs`，见 [**文档**](https://example.com/a_(b))。')).toEqual([
+      { text_run: { content: '一句话说明：', text_element_style: { bold: true } } },
+      { text_run: { content: ' 标识 ' } },
+      { text_run: { content: '__vite-browser-external', text_element_style: { inline_code: true } } },
+      { text_run: { content: ' 与 ' } },
+      { text_run: { content: 'server.fs', text_element_style: { inline_code: true } } },
+      { text_run: { content: '，见 ' } },
+      {
+        text_run: {
+          content: '文档',
+          text_element_style: { bold: true, link: { url: encodeURIComponent('https://example.com/a_(b)') } },
+        },
+      },
+      { text_run: { content: '。' } },
+    ]);
+
+    expect(parseInlineElements('~~旧版~~ *斜体* ***加粗斜体*** <https://feishu.cn>')).toEqual([
+      { text_run: { content: '旧版', text_element_style: { strikethrough: true } } },
+      { text_run: { content: ' ' } },
+      { text_run: { content: '斜体', text_element_style: { italic: true } } },
+      { text_run: { content: ' ' } },
+      { text_run: { content: '加粗斜体', text_element_style: { bold: true, italic: true } } },
+      { text_run: { content: ' ' } },
+      { text_run: { content: 'https://feishu.cn', text_element_style: { link: { url: encodeURIComponent('https://feishu.cn/') } } } },
+    ]);
+  });
+
+  it('avoids false positives on snake_case, math, windows paths, non-http links, and keeps code blocks raw', () => {
+    expect(parseInlineElements('变量 foo_bar_baz 和 2 * 3 * 4 与 C:\\Users\\test\\file 和 [本地](relative.md)')).toEqual([
+      { text_run: { content: '变量 foo_bar_baz 和 2 * 3 * 4 与 C:\\Users\\test\\file 和 [本地](relative.md)' } },
+    ]);
+    expect(parseInlineElements('详情（https://en.wikipedia.org/wiki/Foo_(bar)），以及 https://example.com/p.')).toEqual([
+      { text_run: { content: '详情（' } },
+      {
+        text_run: {
+          content: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+          text_element_style: { link: { url: encodeURIComponent('https://en.wikipedia.org/wiki/Foo_(bar)') } },
+        },
+      },
+      { text_run: { content: '），以及 ' } },
+      {
+        text_run: {
+          content: 'https://example.com/p',
+          text_element_style: { link: { url: encodeURIComponent('https://example.com/p') } },
+        },
+      },
+      { text_run: { content: '.' } },
+    ]);
+    expect(parseInlineElements('\\*转义\\* 与未闭合 **文本')).toEqual([
+      { text_run: { content: '*转义* 与未闭合 **文本' } },
+    ]);
+
+    const codeBlocks = markdownToBlocks('```ts\nconst x = "**raw** https://example.com";\n```');
+    expect(codeBlocks).toEqual([
+      {
+        block_type: 14,
+        code: {
+          elements: [{ text_run: { content: 'const x = "**raw** https://example.com";' } }],
+          style: { language: 63, wrap: true },
+        },
+      },
+    ]);
+  });
+
+  it('converts dividers, todos, quotes, and nested lists into a block tree and inserts children under parent blocks', async () => {
+    const richDoc = [
+      '## 概览',
+      '> 第一行 **重点**',
+      '>',
+      '> 第二行',
+      '---',
+      '- [ ] 待办项',
+      '- [x] 已完成项',
+      '- 父条目',
+      '  - **链接**：https://example.com/a',
+      '  - 子说明',
+      '    - 孙级要点',
+    ].join('\n');
+
+    const tree = markdownToBlockTree(richDoc);
+    expect(tree.map((node) => node.block.block_type)).toEqual([4, 15, 15, 22, 17, 17, 12]);
+    expect(tree[3].block).toEqual({ block_type: 22, divider: {} });
+    expect(tree[4].block.todo.style).toEqual({ done: false });
+    expect(tree[5].block.todo.style).toEqual({ done: true });
+    expect(tree[6].children.map((child) => child.block.block_type)).toEqual([12, 12]);
+    expect(tree[6].children[1].children.map((grand) => grand.block.block_type)).toEqual([12]);
+
+    const fetch = responses(
+      ok({ document: { document_id: 'dox-rich' } }),
+      ok({ children: [
+        { block_id: 'h2' },
+        { block_id: 'q1' },
+        { block_id: 'q2' },
+        { block_id: 'div' },
+        { block_id: 't1' },
+        { block_id: 't2' },
+        { block_id: 'p1' },
+      ] }),
+      ok({ children: [{ block_id: 'c1' }, { block_id: 'c2' }] }),
+      ok({ children: [{ block_id: 'g1' }] }),
+    );
+    try {
+      const result = await create({ title: '富文本测试', markdown: richDoc }, {}, 'rich-1', host);
+      expect(result).toEqual({
+        documentId: 'dox-rich',
+        url: 'https://feishu.cn/docx/dox-rich',
+        blockIds: ['h2', 'q1', 'q2', 'div', 't1', 't2', 'p1', 'c1', 'c2', 'g1'],
+      });
+      const apis = apiCalls(fetch);
+      expect(apis[1][0]).toBe('https://open.feishu.cn/open-apis/docx/v1/documents/dox-rich/blocks/dox-rich/children');
+      expect(apis[2][0]).toBe('https://open.feishu.cn/open-apis/docx/v1/documents/dox-rich/blocks/p1/children');
+      expect(apis[3][0]).toBe('https://open.feishu.cn/open-apis/docx/v1/documents/dox-rich/blocks/c2/children');
+      const childPayload = JSON.parse(apis[2][1].body).children;
+      expect(childPayload[0].bullet.elements).toEqual([
+        { text_run: { content: '链接', text_element_style: { bold: true } } },
+        { text_run: { content: '：' } },
+        {
+          text_run: {
+            content: 'https://example.com/a',
+            text_element_style: { link: { url: encodeURIComponent('https://example.com/a') } },
+          },
+        },
+      ]);
+    } finally { fetch.mockRestore(); }
   });
 
   it('returns the document url after feishu accepts the created blocks', async () => {

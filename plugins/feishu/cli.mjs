@@ -1,6 +1,8 @@
 import { registerApp } from '@larksuiteoapi/node-sdk';
 
 import { startService } from './main.mjs';
+import { markdownTable, markdownToBlocks, markdownToBlockTree, parseInlineElements } from './markdown.mjs';
+export { markdownTable, markdownToBlocks, markdownToBlockTree, parseInlineElements };
 let stopService;
 export function activate(host) { stopService?.(); stopService = startService(host.storage, host.report); }
 export function dispose() { stopService?.(); stopService = undefined; }
@@ -86,53 +88,6 @@ async function updateDocument({ documentId, blockId, block }, _context, _invocat
 }
 const documentUrl = (documentId) => `https://feishu.cn/docx/${documentId}`;
 const failure = (error) => error instanceof Error ? error.message : String(error);
-const BLOCK_KEY = { 2: 'text', 3: 'heading1', 4: 'heading2', 5: 'heading3', 6: 'heading4', 7: 'heading5', 8: 'heading6', 12: 'bullet', 13: 'ordered', 14: 'code', 15: 'quote' };
-const CODE_LANGUAGE = { text: 1, javascript: 30, js: 30, typescript: 63, ts: 63, python: 49, py: 49, go: 22, rust: 53, java: 29, json: 28, bash: 7, sh: 60, shell: 60, sql: 56, html: 24, css: 12, yaml: 67, yml: 67, markdown: 39, md: 39 };
-const textBlock = (block_type, content, style = {}) => ({ block_type, [BLOCK_KEY[block_type]]: { elements: [{ text_run: { content } }], style } });
-/** 命令内部把 Markdown 换成飞书原生块。标题、列表、代码块各自成块，不把源码塞进一个文本块。 */
-export function markdownToBlocks(markdown) {
-  const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n');
-  const blocks = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (!line.trim()) continue;
-    const fence = /^```([^`]*)\s*$/.exec(line);
-    if (fence) {
-      const language = CODE_LANGUAGE[fence[1].trim().toLowerCase()] ?? 1;
-      const body = [];
-      index += 1;
-      while (index < lines.length && !lines[index].startsWith('```')) { body.push(lines[index]); index += 1; }
-      blocks.push(textBlock(14, body.join('\n'), { language, wrap: true }));
-      continue;
-    }
-    const heading = /^(#{1,6})[ \t]+(.*)$/.exec(line);
-    if (heading) { blocks.push(textBlock(2 + heading[1].length, heading[2])); continue; }
-    const bullet = /^[-*][ \t]+(.*)$/.exec(line);
-    if (bullet) { blocks.push(textBlock(12, bullet[1])); continue; }
-    const ordered = /^\d+[.)][ \t]+(.*)$/.exec(line);
-    if (ordered) { blocks.push(textBlock(13, ordered[1], { sequence: 'auto' })); continue; }
-    const quote = /^>[ \t]?(.*)$/.exec(line);
-    if (quote) { blocks.push(textBlock(15, quote[1])); continue; }
-    blocks.push(textBlock(2, line));
-  }
-  return blocks;
-}
-const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
-/** 一张 Markdown 表：第一行表头，第二行分隔，其余是记录。 */
-export function markdownTable(markdown) {
-  const rows = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
-  if (rows.length < 2) throw new Error('需要一张带表头和分隔行的 Markdown 表');
-  const header = cells(rows[0]);
-  const separator = cells(rows[1]);
-  if (!header.length || header.some((name) => !name) || new Set(header).size !== header.length) throw new Error('表头不能为空或重名');
-  if (separator.length !== header.length || separator.some((cell) => !/^:?-+:?$/.test(cell))) throw new Error('第二行必须是表头分隔');
-  const records = rows.slice(2).map((line) => {
-    const values = cells(line);
-    if (values.length !== header.length) throw new Error('表格每一行的列数必须和表头一致');
-    return Object.fromEntries(header.map((name, index) => [name, values[index]]));
-  });
-  return { header, records };
-}
 async function documentIdFrom(credentials, document) {
   const raw = String(document ?? '').trim();
   if (!raw) throw new Error('请提供飞书 docx 或 wiki 链接或文档 ID');
@@ -156,6 +111,28 @@ async function insertChildren(credentials, documentId, parentId, children, index
   }
   return created;
 }
+async function insertBlockTree(credentials, documentId, parentId, nodes, index = -1) {
+  const createdIds = [];
+  for (let offset = 0; offset < nodes.length; offset += 50) {
+    const slice = nodes.slice(offset, offset + 50);
+    const inserted = await insertChildren(
+      credentials,
+      documentId,
+      parentId,
+      slice.map((node) => node.block),
+      index < 0 ? -1 : index + offset,
+    );
+    for (let i = 0; i < slice.length; i += 1) {
+      const blockId = inserted[i]?.block_id;
+      if (blockId) createdIds.push(blockId);
+      if (slice[i].children.length && blockId) {
+        const childIds = await insertBlockTree(credentials, documentId, blockId, slice[i].children, -1);
+        createdIds.push(...childIds);
+      }
+    }
+  }
+  return createdIds;
+}
 async function blockIdsAfter(credentials, documentId, blockId) {
   const items = [];
   let pageToken = '';
@@ -175,30 +152,30 @@ async function blockIdsAfter(credentials, documentId, blockId) {
   return { parentId: target.parent_id, index: at + 1 };
 }
 async function createDocument({ title, markdown }, _context, _invocationId, host) {
-  const blocks = markdownToBlocks(markdown);
-  if (!blocks.length) throw new Error('Markdown 没有可写入的块');
+  const tree = markdownToBlockTree(markdown);
+  if (!tree.length) throw new Error('Markdown 没有可写入的块');
   const credentials = await getCredentials(host);
   const created = await request(credentials, '/docx/v1/documents', { method: 'POST', body: JSON.stringify({ title }) });
   const documentId = created.document?.document_id;
   if (!documentId) throw new Error('飞书没有返回文档标识');
   const url = documentUrl(documentId);
   try {
-    const inserted = await insertChildren(credentials, documentId, documentId, blocks);
-    return { documentId, url, blockIds: inserted.map((block) => block.block_id).filter(Boolean) };
+    const blockIds = await insertBlockTree(credentials, documentId, documentId, tree);
+    return { documentId, url, blockIds };
   } catch (error) {
     return { documentId, url, error: failure(error) };
   }
 }
 async function applyMarkdown({ document, markdown, blockId }, _context, _invocationId, host) {
-  const blocks = markdownToBlocks(markdown);
-  if (!blocks.length) throw new Error('Markdown 没有可写入的块');
+  const tree = markdownToBlockTree(markdown);
+  if (!tree.length) throw new Error('Markdown 没有可写入的块');
   const credentials = await getCredentials(host);
   const documentId = await documentIdFrom(credentials, document);
   const place = blockId ? await blockIdsAfter(credentials, documentId, blockId) : { parentId: documentId, index: -1 };
   const url = documentUrl(documentId);
   try {
-    const inserted = await insertChildren(credentials, documentId, place.parentId, blocks, place.index);
-    return { documentId, url, blockIds: inserted.map((block) => block.block_id).filter(Boolean) };
+    const blockIds = await insertBlockTree(credentials, documentId, place.parentId, tree, place.index);
+    return { documentId, url, blockIds };
   } catch (error) {
     return { documentId, url, error: failure(error) };
   }
